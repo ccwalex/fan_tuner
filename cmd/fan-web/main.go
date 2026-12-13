@@ -29,6 +29,7 @@ func main() {
 	srv := &webui.Server{
 		Addr:       *addr,
 		GPUPath:    *gpuPath,
+		GroupsPath: *groupsPath,
 		SocketPath: socket,
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

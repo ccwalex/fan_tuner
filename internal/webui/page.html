@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
-  <title>GPU fan curve</title>
+  <title>fan_optimizer</title>
   <style>
     :root { font-family: system-ui, sans-serif; background: #0f1115; color: #e8eaed; }
     body { max-width: 720px; margin: 2rem auto; padding: 0 1rem; }
@@ -21,9 +21,17 @@
   </style>
 </head>
 <body>
-  <h1>GPU fan curve (human only)</h1>
-  <p style="color:#9aa0a6;font-size:0.9rem">Adjust sliders, save to apply. Case fans are not changed here.</p>
+  <h1>fan_optimizer</h1>
+  <p style="color:#9aa0a6;font-size:0.9rem">Adjust sliders and save to apply. GPU curve is human-only; case fans use optimizer + optional min PWM floor.</p>
+  <div class="card" id="caseCard">
+    <h2 style="margin:0 0 0.5rem;font-size:1rem;font-weight:600">Case / CPU min PWM</h2>
+    <p style="color:#9aa0a6;font-size:0.85rem;margin:0 0 0.75rem">Per fan group duty floor (0% = optimizer may stop the fan). Does not change learned profile knots.</p>
+    <div id="groupSliders"></div>
+    <button type="button" id="saveGroups">Save case min PWM</button>
+    <div class="status" id="statusGroups"></div>
+  </div>
   <div class="card">
+    <h2 style="margin:0 0 0.5rem;font-size:1rem;font-weight:600">GPU fan curve</h2>
     <label>GPU</label>
     <select id="gpuIndex"></select>
     <label>Mode</label>
@@ -51,6 +59,7 @@
   </div>
   <script>
     let cfg = { mode: 'curve', t_crit_c: 83, gpus: [] };
+    let groupsCfg = { groups: [] };
     let gpuIdx = 0;
     const ids = ['t_on','t_off','min_duty','t_full','scale','slew_up','slew_down'];
     function gpu() { return cfg.gpus[gpuIdx] || {}; }
@@ -62,6 +71,62 @@
       document.getElementById('gpuIndex').onchange = () => { gpuIdx = +document.getElementById('gpuIndex').value; loadGpuToSliders(); draw(); };
       document.getElementById('mode').onchange = () => { cfg.mode = document.getElementById('mode').value; draw(); };
       document.getElementById('save').onclick = save;
+      document.getElementById('saveGroups').onclick = saveGroups;
+    }
+    function pctFromMin(m) { return Math.round((m ?? 0) * 100); }
+    function minFromPct(p) { return Math.max(0, Math.min(1, p / 100)); }
+    function renderGroupSliders() {
+      const root = document.getElementById('groupSliders');
+      root.innerHTML = '';
+      groupsCfg.groups.forEach((g, i) => {
+        const id = 'gmin_' + i;
+        const wrap = document.createElement('div');
+        const label = document.createElement('label');
+        label.htmlFor = id;
+        const val = document.createElement('span');
+        val.className = 'val';
+        val.id = id + '_v';
+        val.textContent = pctFromMin(g.min_pwm);
+        label.appendChild(document.createTextNode((g.name || ('group ' + i)) + ' min % '));
+        label.appendChild(val);
+        const input = document.createElement('input');
+        input.type = 'range';
+        input.id = id;
+        input.min = 0;
+        input.max = 80;
+        input.step = 1;
+        input.value = pctFromMin(g.min_pwm);
+        input.oninput = () => {
+          g.min_pwm = minFromPct(+input.value);
+          val.textContent = pctFromMin(g.min_pwm);
+        };
+        wrap.appendChild(label);
+        wrap.appendChild(input);
+        root.appendChild(wrap);
+      });
+    }
+    async function loadGroups() {
+      try {
+        const r = await fetch('/api/groups');
+        if (!r.ok) {
+          document.getElementById('caseCard').style.display = 'none';
+          return;
+        }
+        groupsCfg = await r.json();
+        if (!groupsCfg.groups) groupsCfg.groups = [];
+        renderGroupSliders();
+      } catch (_) {
+        document.getElementById('caseCard').style.display = 'none';
+      }
+    }
+    async function saveGroups() {
+      const body = {
+        groups: groupsCfg.groups.map(g => ({ name: g.name, min_pwm: g.min_pwm ?? 0 }))
+      };
+      const r = await fetch('/api/groups', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      const j = await r.json();
+      document.getElementById('statusGroups').textContent = j.ok ? 'Saved and applied.' : (j.error || 'Failed');
+      if (j.ok) await loadGroups();
     }
     function loadGpuToSliders() {
       const g = gpu();
@@ -159,6 +224,7 @@
       if (j.ok) await load();
     }
     bind();
+    loadGroups();
     load();
   </script>
 </body>

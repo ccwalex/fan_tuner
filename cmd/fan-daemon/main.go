@@ -61,9 +61,13 @@ func main() {
 		srv := &webui.Server{
 			Addr:       *webAddr,
 			GPUPath:    *gpuPath,
+			GroupsPath: *groupsPath,
 			SocketPath: groups.SocketPath,
 			OnApply: func(gc config.GPUCurveConfig) {
 				d.ApplyGPUCurve(gc)
+			},
+			OnGroups: func(g config.GroupsConfig) {
+				d.ApplyGroupsMinPWM(g)
 			},
 		}
 		go func() {

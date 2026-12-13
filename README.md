@@ -23,7 +23,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o fan-daemon ./cmd/fan-daemon
 
 ## Config
 
-- `config/groups.example.json` — PWM groups, TDP, targets
+- `config/groups.example.json` — PWM groups, optional per-group `min_pwm`, TDP, targets
 - `config/gpu_curve.json` — GPU `t_on`, slew, scale
 - `config/human.json` — noise weight, search aggression
 
@@ -51,7 +51,7 @@ Stdlib HTTP only, bind localhost by default.
 ./fan-daemon -groups config/groups.example.json -web 127.0.0.1:8765
 ```
 
-Open http://127.0.0.1:8765 — sliders for `t_on`, `t_off`, min duty, `t_full`, scale, ramp slew. Preview curve chart. **Save & apply** writes `gpu_curve.json` and reloads the daemon.
+Open http://127.0.0.1:8765 — case-fan **min PWM** sliders per group, plus GPU sliders for `t_on`, `t_off`, min duty, `t_full`, scale, ramp slew. Preview curve chart. **Save** writes the relevant JSON and reloads the daemon (`reload-groups` / `reload-gpu`).
 
 **Standalone** (daemon must already be running for apply via socket):
 

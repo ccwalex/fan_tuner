@@ -40,6 +40,8 @@ On shutdown, the daemon (and systemd `ExecStopPost`) can restore **automatic** P
 
 Case groups are **logical PWM bundles** defined in config (or produced by discovery). The optimizer does not need labels like “front intake”; it only sees group indices and duties.
 
+Optional **`min_pwm`** per group (0..1 duty floor) prevents the optimizer from commanding below that PWM (useful for fans that stall at very low speed). Omit or set `0` to allow full stop. Hard temp caps still drive 100% when needed.
+
 ## Load and ambient context
 
 **Power context** `x` is normalized to TDP fractions: `(P_cpu/TDP_cpu, P_gpu0/TDP_gpu0, P_gpu1/TDP_gpu1)`, smoothed with an EMA in the daemon. **Ambient** `T_amb` comes from a configured sensor or an idle-chip proxy.
@@ -93,7 +95,7 @@ Per-GPU parameters (JSON + web UI):
 
 Mode `nvidia-auto` defers to the driver where configured; `curve` drives fan duty through the backend. Bayesian / profile search **never** writes GPU curve fields.
 
-**Web UI** (`-web` on daemon or `fan-web`): localhost sliders and canvas preview; save writes `gpu_curve.json` and signals reload (`reload-gpu` over the Unix socket).
+**Web UI** (`-web` on daemon or `fan-web`): localhost sliders and canvas preview for the GPU curve; save writes `gpu_curve.json` and signals reload (`reload-gpu` over the Unix socket). A separate card edits **per-group `min_pwm`** floors on case/CPU groups (`groups.json`); save merges only those fields and signals `reload-groups`.
 
 ## Human feedback
 
@@ -106,6 +108,7 @@ Unix socket commands (also via `fanctl`):
 | `observe` | Return to BIOS snapshot seeding for current context |
 | `seed-done` | Mark manual seed workflow complete |
 | `reload-gpu` | Reload GPU curve from disk |
+| `reload-groups` | Reload group `min_pwm` floors from disk |
 | `sim-load` | (simulation) Inject synthetic load for testing |
 
 Preferences live in `config/human.json` and are merged with ephemeral flags in the feedback store.

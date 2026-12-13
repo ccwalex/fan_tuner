@@ -113,7 +113,7 @@ func (d *Daemon) tick(ctx context.Context) error {
 		d.Prof.SetMode("control")
 		copy(d.uRef, k.U0)
 		copy(d.uApply, k.U0)
-		d.search = search.NewState(d.uRef, human.SearchAggression, time.Now().UnixNano(), search.TrialExplore)
+		d.search = search.NewState(d.uRef, human.SearchAggression, time.Now().UnixNano(), search.TrialExplore, d.minPWMSlice(n))
 		d.inTrial = true
 		d.trialStart = time.Now()
 		d.search.Active = true
@@ -123,7 +123,7 @@ func (d *Daemon) tick(ctx context.Context) error {
 	// hard cap
 	if sensors.OverHardCap(read.Temps, d.Groups.TempHardCapC) {
 		for i := 0; i < n; i++ {
-			_ = d.Backend.WriteGroupDuty(i, 1)
+			_ = d.writeGroupDuty(i, 1)
 		}
 		return nil
 	}
@@ -167,7 +167,7 @@ func (d *Daemon) tick(ctx context.Context) error {
 		} else if underTrial {
 			mode = search.TrialUnder
 		}
-		d.search = search.NewState(base, human.SearchAggression, time.Now().UnixNano(), mode)
+		d.search = search.NewState(base, human.SearchAggression, time.Now().UnixNano(), mode, d.minPWMSlice(n))
 		d.inTrial = true
 		d.trialStart = time.Now()
 	}
@@ -181,7 +181,8 @@ func (d *Daemon) tick(ctx context.Context) error {
 			over := miss || hot
 			candidate := d.search.SuggestTrial()
 			for i := 0; i < n; i++ {
-				_ = d.Backend.WriteGroupDuty(i, candidate[i])
+				candidate[i] = d.clampGroupDuty(i, candidate[i])
+				_ = d.writeGroupDuty(i, candidate[i])
 			}
 			d.uApply = candidate
 			if time.Since(d.trialStart) >= settleDur {
@@ -221,9 +222,36 @@ func (d *Daemon) tick(ctx context.Context) error {
 	}
 	for i := 0; i < n; i++ {
 		d.uApply[i] = slew(d.uApply[i], target[i], 0.08)
-		_ = d.Backend.WriteGroupDuty(i, d.uApply[i])
+		d.uApply[i] = d.clampGroupDuty(i, d.uApply[i])
+		_ = d.writeGroupDuty(i, d.uApply[i])
 	}
 	return nil
+}
+
+func (d *Daemon) minPWMSlice(n int) []float64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.Groups.MinPWMSlice(n)
+}
+
+func (d *Daemon) clampGroupDuty(group int, duty float64) float64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.Groups.ClampGroupDuty(group, duty)
+}
+
+func (d *Daemon) writeGroupDuty(group int, duty float64) error {
+	return d.Backend.WriteGroupDuty(group, duty)
+}
+
+func (d *Daemon) setBackendGroups(g config.GroupsConfig) {
+	g.Defaults()
+	if lg, ok := d.Backend.(*sensors.Linux); ok {
+		lg.SetGroups(g)
+	}
+	if sb, ok := d.Backend.(*sensors.SimBackend); ok {
+		sb.SetGroups(g)
+	}
 }
 
 func slew(cur, tgt, step float64) float64 {
@@ -362,6 +390,14 @@ func (d *Daemon) handleConn(c net.Conn) {
 				_ = d.Prof.Save()
 			}
 		}
+	case "reload-groups":
+		if p := msg["path"]; p != "" {
+			var gc config.GroupsConfig
+			if config.LoadJSON(p, &gc) == nil {
+				gc.Defaults()
+				d.ApplyGroupsMinPWM(gc)
+			}
+		}
 	default:
 		if msg["cmd"] == "sim-load" {
 			if sb, ok := d.Backend.(*sensors.SimBackend); ok {
@@ -373,6 +409,27 @@ func (d *Daemon) handleConn(c net.Conn) {
 		}
 	}
 	_, _ = c.Write([]byte(`{"ok":true}`))
+}
+
+// ApplyGroupsMinPWM reloads full groups file but only applies min_pwm fields in-process.
+func (d *Daemon) ApplyGroupsMinPWM(fromDisk config.GroupsConfig) {
+	d.mu.Lock()
+	for i := range d.Groups.Groups {
+		if i < len(fromDisk.Groups) && d.Groups.Groups[i].Name == fromDisk.Groups[i].Name {
+			d.Groups.Groups[i].MinPWM = fromDisk.Groups[i].MinPWM
+		} else {
+			for _, fg := range fromDisk.Groups {
+				if fg.Name == d.Groups.Groups[i].Name {
+					d.Groups.Groups[i].MinPWM = fg.MinPWM
+					break
+				}
+			}
+		}
+	}
+	d.Groups.Defaults()
+	g := d.Groups
+	d.mu.Unlock()
+	d.setBackendGroups(g)
 }
 
 // ApplyGPUCurve updates in-process GPU controller (from web UI).

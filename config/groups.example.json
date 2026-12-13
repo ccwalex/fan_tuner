@@ -18,6 +18,7 @@
     },
     {
       "name": "cpu_cooler",
+      "min_pwm": 0.2,
       "channels": [{ "hwmon": "hwmon3", "pwm": 1 }]
     }
   ],

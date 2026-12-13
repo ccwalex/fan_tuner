@@ -19,8 +19,17 @@ type SimBackend struct {
 	load   [3]float64
 }
 
+// SetGroups updates config used for min_pwm clamping on write.
+func (s *SimBackend) SetGroups(g config.GroupsConfig) {
+	g.Defaults()
+	s.mu.Lock()
+	s.Groups = g
+	s.mu.Unlock()
+}
+
 // NewSim creates simulator backend.
 func NewSim(g config.GroupsConfig, seed int64) *SimBackend {
+	g.Defaults()
 	n := len(g.Groups)
 	return &SimBackend{
 		Groups: g,
@@ -63,7 +72,7 @@ func (s *SimBackend) WriteGroupDuty(group int, duty float64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if group >= 0 && group < len(s.duties) {
-		s.duties[group] = duty
+		s.duties[group] = s.Groups.ClampGroupDuty(group, duty)
 	}
 	return nil
 }

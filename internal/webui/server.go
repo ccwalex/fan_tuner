@@ -14,12 +14,14 @@ import (
 //go:embed page.html
 var pageHTML []byte
 
-// Server serves GPU curve editor on localhost.
+// Server serves GPU curve and case-fan min PWM editor on localhost.
 type Server struct {
 	Addr       string
 	GPUPath    string
+	GroupsPath string
 	SocketPath string
 	OnApply    func(cfg config.GPUCurveConfig)
+	OnGroups   func(cfg config.GroupsConfig)
 }
 
 // Run starts HTTP server until ctx done.
@@ -34,6 +36,7 @@ func (s *Server) Run(ctx context.Context) error {
 		_, _ = w.Write(pageHTML)
 	})
 	mux.HandleFunc("/api/gpu-curve", s.handleGPUCurve)
+	mux.HandleFunc("/api/groups", s.handleGroups)
 
 	srv := &http.Server{Addr: s.Addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
@@ -89,6 +92,87 @@ func notifyDaemon(socketPath, gpuPath string) error {
 	}
 	defer conn.Close()
 	msg, _ := json.Marshal(map[string]string{"cmd": "reload-gpu", "path": gpuPath})
+	_, err = conn.Write(msg)
+	return err
+}
+
+// groupsAPI is the wire format for /api/groups.
+type groupsAPI struct {
+	Groups []groupMinAPI `json:"groups"`
+}
+
+type groupMinAPI struct {
+	Name   string  `json:"name"`
+	MinPWM float64 `json:"min_pwm"`
+}
+
+func (s *Server) handleGroups(w http.ResponseWriter, r *http.Request) {
+	if s.GroupsPath == "" {
+		http.Error(w, "groups path not configured", http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	switch r.Method {
+	case http.MethodGet:
+		var cfg config.GroupsConfig
+		if err := config.LoadJSON(s.GroupsPath, &cfg); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		}
+		cfg.Defaults()
+		out := groupsAPI{Groups: make([]groupMinAPI, 0, len(cfg.Groups))}
+		for _, g := range cfg.Groups {
+			out.Groups = append(out.Groups, groupMinAPI{Name: g.Name, MinPWM: g.MinPWM})
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	case http.MethodPost:
+		var body groupsAPI
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		}
+		var cfg config.GroupsConfig
+		if err := config.LoadJSON(s.GroupsPath, &cfg); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		}
+		updates := make([]config.GroupPWM, len(body.Groups))
+		for i, g := range body.Groups {
+			updates[i] = config.GroupPWM{Name: g.Name, MinPWM: g.MinPWM}
+		}
+		if err := cfg.MergeGroupMinPWM(updates); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		}
+		cfg.Defaults()
+		if err := config.SaveJSON(s.GroupsPath, cfg); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		}
+		if s.OnGroups != nil {
+			s.OnGroups(cfg)
+		}
+		if s.SocketPath != "" {
+			_ = notifyDaemonGroups(s.SocketPath, s.GroupsPath)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func notifyDaemonGroups(socketPath, groupsPath string) error {
+	conn, err := net.DialTimeout("unix", socketPath, 2*time.Second)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	msg, _ := json.Marshal(map[string]string{"cmd": "reload-groups", "path": groupsPath})
 	_, err = conn.Write(msg)
 	return err
 }

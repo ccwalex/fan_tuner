@@ -22,6 +22,7 @@ type State struct {
 	Active     bool
 	URef       []float64
 	UCandidate []float64
+	MinPWM     []float64 // per-group duty floor 0..1
 	Mode       TrialMode
 	Aggression float64
 	RNG        *rand.Rand
@@ -29,11 +30,13 @@ type State struct {
 }
 
 // NewState starts search around uRef.
-func NewState(uRef []float64, aggression float64, seed int64, mode TrialMode) *State {
+func NewState(uRef []float64, aggression float64, seed int64, mode TrialMode, minPWM []float64) *State {
 	u := append([]float64(nil), uRef...)
+	u = applyMinPWM(u, minPWM)
 	return &State{
 		URef:       uRef,
 		UCandidate: u,
+		MinPWM:     minPWM,
 		Mode:       mode,
 		Aggression: aggression,
 		RNG:        rand.New(rand.NewSource(seed)),
@@ -52,41 +55,42 @@ func (s *State) SuggestTrial() []float64 {
 	case TrialOver:
 		if s.RNG.Float64() < 0.4 {
 			for i := range out {
-				out[i] = clamp01(out[i] + step*2)
+				out[i] = clampGroup(out[i]+step*2, s.minAt(i))
 			}
 		} else {
 			g := s.RNG.Intn(n)
-			out[g] = clamp01(out[g] + step*3)
+			out[g] = clampGroup(out[g]+step*3, s.minAt(g))
 		}
 	case TrialUnder:
 		if s.RNG.Float64() < 0.5 {
 			for i := range out {
-				out[i] = clamp01(out[i] - step)
+				out[i] = clampGroup(out[i]-step, s.minAt(i))
 			}
 		} else {
 			g := s.RNG.Intn(n)
-			out[g] = clamp01(out[g] - step*2)
+			out[g] = clampGroup(out[g]-step*2, s.minAt(g))
 		}
 		s.Proposed = true
 	default:
 		switch s.RNG.Intn(3) {
 		case 0:
 			g := s.RNG.Intn(n)
-			out[g] = clamp01(out[g] + s.RNG.NormFloat64()*step)
+			out[g] = clampGroup(out[g]+s.RNG.NormFloat64()*step, s.minAt(g))
 		case 1:
 			g1 := s.RNG.Intn(n)
 			g2 := s.RNG.Intn(n)
 			if g1 != g2 {
 				d := step * 2
-				out[g1] = clamp01(out[g1] + d)
-				out[g2] = clamp01(out[g2] - d*0.5)
+				out[g1] = clampGroup(out[g1]+d, s.minAt(g1))
+				out[g2] = clampGroup(out[g2]-d*0.5, s.minAt(g2))
 			}
 		default:
 			for i := range out {
-				out[i] = clamp01(out[i] - step*0.5)
+				out[i] = clampGroup(out[i]-step*0.5, s.minAt(i))
 			}
 		}
 	}
+	out = applyMinPWM(out, s.MinPWM)
 	s.UCandidate = out
 	return out
 }
@@ -141,6 +145,34 @@ func ShouldCommitUnder(uRef, candidate []float64, thresh float64, overshoot floa
 	return ShouldCommit(uRef, candidate, thresh) && DutiesNotAboveRef(uRef, candidate)
 }
 
-func clamp01(v float64) float64 {
-	return math.Max(0, math.Min(1, v))
+func (s *State) minAt(i int) float64 {
+	if i < 0 || i >= len(s.MinPWM) {
+		return 0
+	}
+	return s.MinPWM[i]
+}
+
+func clampGroup(v, min float64) float64 {
+	v = math.Max(0, math.Min(1, v))
+	if v < min {
+		return min
+	}
+	return v
+}
+
+func applyMinPWM(out, mins []float64) []float64 {
+	if len(mins) == 0 {
+		return out
+	}
+	for i := range out {
+		out[i] = clampGroup(out[i], minAt(mins, i))
+	}
+	return out
+}
+
+func minAt(mins []float64, i int) float64 {
+	if i < 0 || i >= len(mins) {
+		return 0
+	}
+	return mins[i]
 }

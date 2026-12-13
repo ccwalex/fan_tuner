@@ -7,7 +7,7 @@ import (
 func TestSuggestTrialUnderNeverIncreases(t *testing.T) {
 	uRef := []float64{0.5, 0.6, 0.4, 0.55, 0.7}
 	for seed := int64(0); seed < 50; seed++ {
-		s := NewState(uRef, 1, seed, TrialUnder)
+		s := NewState(uRef, 1, seed, TrialUnder, nil)
 		for i := 0; i < 5; i++ {
 			cand := s.SuggestTrial()
 			if i > 0 {
@@ -26,7 +26,7 @@ func TestSuggestTrialUnderNeverIncreases(t *testing.T) {
 
 func TestSuggestTrialOverCanIncrease(t *testing.T) {
 	uRef := []float64{0.3, 0.3}
-	s := NewState(uRef, 1, 1, TrialOver)
+	s := NewState(uRef, 1, 1, TrialOver, nil)
 	raised := false
 	for i := 0; i < 20; i++ {
 		cand := s.SuggestTrial()
@@ -56,6 +56,18 @@ func TestShouldCommitUnder(t *testing.T) {
 	high := []float64{0.52, 0.38}
 	if ShouldCommitUnder(uRef, high, 0.10, 0, false) {
 		t.Fatal("duty above ref blocks commit")
+	}
+}
+
+func TestSuggestTrialRespectsMinPWM(t *testing.T) {
+	uRef := []float64{0.05, 0.05}
+	mins := []float64{0.2, 0}
+	s := NewState(uRef, 1, 42, TrialUnder, mins)
+	for i := 0; i < 30; i++ {
+		cand := s.SuggestTrial()
+		if cand[0] < 0.2-1e-9 {
+			t.Fatalf("group 0 below min_pwm: %v", cand[0])
+		}
 	}
 }
 

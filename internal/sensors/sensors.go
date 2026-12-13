@@ -45,7 +45,16 @@ type Linux struct {
 
 // NewLinux backend.
 func NewLinux(g config.GroupsConfig) *Linux {
+	g.Defaults()
 	return &Linux{Groups: g}
+}
+
+// SetGroups updates config used for min_pwm clamping on write.
+func (l *Linux) SetGroups(g config.GroupsConfig) {
+	g.Defaults()
+	l.mu.Lock()
+	l.Groups = g
+	l.mu.Unlock()
 }
 
 // Read sensors.
@@ -167,17 +176,15 @@ func readFirstTemp(hwmonPrefix, label string) (float64, error) {
 
 // WriteGroupDuty writes pwm for all channels in group.
 func (l *Linux) WriteGroupDuty(group int, duty float64) error {
-	if group < 0 || group >= len(l.Groups.Groups) {
+	l.mu.Lock()
+	groups := l.Groups
+	l.mu.Unlock()
+	if group < 0 || group >= len(groups.Groups) {
 		return fmt.Errorf("bad group")
 	}
-	if duty < 0 {
-		duty = 0
-	}
-	if duty > 1 {
-		duty = 1
-	}
+	duty = groups.ClampGroupDuty(group, duty)
 	val := int(duty * 255)
-	g := l.Groups.Groups[group]
+	g := groups.Groups[group]
 	for _, ch := range g.Channels {
 		base := filepath.Join("/sys/class/hwmon", ch.Hwmon)
 		enable := filepath.Join(base, fmt.Sprintf("pwm%d_enable", ch.PWM))

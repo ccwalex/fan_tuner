@@ -3,12 +3,14 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 )
 
 // GroupPWM maps one logical fan group to hwmon PWM channels.
 type GroupPWM struct {
-	Name    string   `json:"name"`
+	Name     string    `json:"name"`
+	MinPWM   float64   `json:"min_pwm,omitempty"` // 0..1 duty floor; 0 = none
 	Channels []PWMChan `json:"channels"`
 }
 
@@ -132,4 +134,63 @@ func (g *GroupsConfig) Defaults() {
 	if g.UndercoolMarginC == 0 {
 		g.UndercoolMarginC = 5
 	}
+	for i := range g.Groups {
+		g.Groups[i].MinPWM = clampDuty(g.Groups[i].MinPWM)
+	}
+}
+
+// MinPWM returns the configured floor for group i (0..1).
+func (g *GroupsConfig) MinPWM(i int) float64 {
+	if i < 0 || i >= len(g.Groups) {
+		return 0
+	}
+	return g.Groups[i].MinPWM
+}
+
+// ClampGroupDuty applies group min_pwm and caps at 1.
+func (g *GroupsConfig) ClampGroupDuty(group int, duty float64) float64 {
+	duty = clampDuty(duty)
+	if m := g.MinPWM(group); duty < m {
+		return m
+	}
+	return duty
+}
+
+// MinPWMSlice returns per-group floors for n groups.
+func (g *GroupsConfig) MinPWMSlice(n int) []float64 {
+	out := make([]float64, n)
+	for i := 0; i < n && i < len(g.Groups); i++ {
+		out[i] = g.Groups[i].MinPWM
+	}
+	return out
+}
+
+// MergeGroupMinPWM updates min_pwm for groups named in updates (other fields unchanged).
+func (g *GroupsConfig) MergeGroupMinPWM(updates []GroupPWM) error {
+	byName := make(map[string]float64, len(updates))
+	for _, u := range updates {
+		byName[u.Name] = clampDuty(u.MinPWM)
+	}
+	for i := range g.Groups {
+		if v, ok := byName[g.Groups[i].Name]; ok {
+			g.Groups[i].MinPWM = v
+			delete(byName, g.Groups[i].Name)
+		}
+	}
+	if len(byName) > 0 {
+		for name := range byName {
+			return fmt.Errorf("unknown group %q", name)
+		}
+	}
+	return nil
+}
+
+func clampDuty(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
 }
