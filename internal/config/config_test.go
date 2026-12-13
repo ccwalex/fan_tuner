@@ -2,6 +2,17 @@ package config
 
 import "testing"
 
+func TestDefaultsCommitThresholds(t *testing.T) {
+	g := GroupsConfig{}
+	g.Defaults()
+	if g.CommitPWMThresh != 0.10 {
+		t.Fatalf("over thresh: %v", g.CommitPWMThresh)
+	}
+	if g.CommitPWMThreshUnder != 0.05 {
+		t.Fatalf("under thresh: %v", g.CommitPWMThreshUnder)
+	}
+}
+
 func TestClampGroupDuty(t *testing.T) {
 	g := GroupsConfig{Groups: []GroupPWM{
 		{Name: "a", MinPWM: 0.25},

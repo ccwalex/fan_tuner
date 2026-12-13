@@ -26,6 +26,7 @@
   "temp_targets_c": { "cpu": 75, "gpu0": 78, "gpu1": 78 },
   "temp_hard_cap_c": { "cpu": 95, "gpu0": 83, "gpu1": 83 },
   "commit_pwm_threshold": 0.10,
+  "commit_pwm_threshold_under": 0.05,
   "load_step": 0.15,
   "ambient_step_c": 4,
   "stable_sec": 8,

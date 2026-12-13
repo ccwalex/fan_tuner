@@ -43,6 +43,25 @@ func NewState(uRef []float64, aggression float64, seed int64, mode TrialMode, mi
 	}
 }
 
+// PickTrialMode chooses over / under / explore. Callers must not start an
+// under search during the under-trial cooldown; this helper only maps flags.
+func PickTrialMode(miss, hot, under bool) TrialMode {
+	if miss || hot {
+		return TrialOver
+	}
+	if under {
+		return TrialUnder
+	}
+	return TrialExplore
+}
+
+const (
+	exploreStep = 0.05
+	// underStep is sized to meet the default over-target commit gate (10%) so
+	// a single held under-proposal can persist into the profile.
+	underStep = 0.10
+)
+
 // SuggestTrial proposes the next duty vector (or returns frozen candidate for under trials).
 func (s *State) SuggestTrial() []float64 {
 	if s.Mode == TrialUnder && s.Proposed {
@@ -50,7 +69,7 @@ func (s *State) SuggestTrial() []float64 {
 	}
 	n := len(s.URef)
 	out := append([]float64(nil), s.UCandidate...)
-	step := 0.05 * s.Aggression
+	step := exploreStep * s.Aggression
 	switch s.Mode {
 	case TrialOver:
 		if s.RNG.Float64() < 0.4 {
@@ -62,13 +81,14 @@ func (s *State) SuggestTrial() []float64 {
 			out[g] = clampGroup(out[g]+step*3, s.minAt(g))
 		}
 	case TrialUnder:
+		down := underStep * s.Aggression
 		if s.RNG.Float64() < 0.5 {
 			for i := range out {
-				out[i] = clampGroup(out[i]-step, s.minAt(i))
+				out[i] = clampGroup(out[i]-down, s.minAt(i))
 			}
 		} else {
 			g := s.RNG.Intn(n)
-			out[g] = clampGroup(out[g]-step*2, s.minAt(g))
+			out[g] = clampGroup(out[g]-down*1.5, s.minAt(g))
 		}
 		s.Proposed = true
 	default:
@@ -121,7 +141,8 @@ func Score(temps map[string]float64, targets config.TempTargets, tAmb, noiseWeig
 
 // ShouldCommit if candidate moved enough from uRef.
 func ShouldCommit(uRef, candidate []float64, thresh float64) bool {
-	return profile.MaxPWMDelta(uRef, candidate) >= thresh
+	const eps = 1e-9
+	return profile.MaxPWMDelta(uRef, candidate)+eps >= thresh
 }
 
 // DutiesNotAboveRef true if no group duty exceeds the cell reference.

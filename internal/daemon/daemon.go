@@ -113,7 +113,9 @@ func (d *Daemon) tick(ctx context.Context) error {
 		d.Prof.SetMode("control")
 		copy(d.uRef, k.U0)
 		copy(d.uApply, k.U0)
-		d.search = search.NewState(d.uRef, human.SearchAggression, time.Now().UnixNano(), search.TrialExplore, d.minPWMSlice(n))
+		under := sensors.UnderTarget(read.Temps, d.Groups.TempTargetsC, human.TempTargetOffsetC, d.Groups.UndercoolMarginC)
+		mode := search.PickTrialMode(false, false, under)
+		d.search = search.NewState(d.uRef, human.SearchAggression, time.Now().UnixNano(), mode, d.minPWMSlice(n))
 		d.inTrial = true
 		d.trialStart = time.Now()
 		d.search.Active = true
@@ -151,22 +153,21 @@ func (d *Daemon) tick(ctx context.Context) error {
 	underCooldown := time.Since(d.lastUnderAt) >= settleDur
 	newCell := d.farFromKnots(x, read.TAmb)
 	ambientDrift := d.ambientDrift(x, read.TAmb)
-	underTrial := under && underCooldown && !newCell && !ambientDrift && !loud
-
+	// Prefer under-target step-down whenever temps have margin. Do not start
+	// mixed explore while under-cooled (newCell/ambientDrift used to force
+	// TrialExplore and blocked under trials). During under cooldown, skip
+	// newCell/ambient searches so PWM is not yanked back toward the old knot.
+	underReady := under && underCooldown
 	needSearch := d.inTrial || !d.seedDone ||
-		(stable && (miss || underTrial || newCell || ambientDrift || loud || hot))
+		(stable && (miss || hot || underReady || loud ||
+			(!under && (newCell || ambientDrift))))
 
 	if needSearch && stable && d.search == nil {
 		base := uInterp
 		if miss && len(d.uRef) == n {
 			base = d.uRef
 		}
-		mode := search.TrialExplore
-		if miss || hot {
-			mode = search.TrialOver
-		} else if underTrial {
-			mode = search.TrialUnder
-		}
+		mode := search.PickTrialMode(miss, hot, underReady)
 		d.search = search.NewState(base, human.SearchAggression, time.Now().UnixNano(), mode, d.minPWMSlice(n))
 		d.inTrial = true
 		d.trialStart = time.Now()
@@ -196,7 +197,7 @@ func (d *Daemon) tick(ctx context.Context) error {
 				commit := false
 				switch d.search.Mode {
 				case search.TrialUnder:
-					commit = search.ShouldCommitUnder(uRef, candidate, d.Groups.CommitPWMThresh, os, miss)
+					commit = search.ShouldCommitUnder(uRef, candidate, d.Groups.CommitPWMThreshUnder, os, miss)
 					d.lastUnderAt = time.Now()
 				default:
 					commit = search.ShouldCommit(uRef, candidate, d.Groups.CommitPWMThresh) && (os == 0 || !over)

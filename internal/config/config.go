@@ -26,8 +26,9 @@ type GroupsConfig struct {
 	TDPWatts        TDPLimits          `json:"tdp_watts"`
 	TempTargetsC    TempTargets        `json:"temp_targets_c"`
 	TempHardCapC    TempTargets        `json:"temp_hard_cap_c"`
-	CommitPWMThresh float64            `json:"commit_pwm_threshold"` // default 0.10
-	LoadStep        float64            `json:"load_step"`            // power frac step
+	CommitPWMThresh      float64 `json:"commit_pwm_threshold"`       // default 0.10
+	CommitPWMThreshUnder float64 `json:"commit_pwm_threshold_under"` // default 0.05; under-target commits only
+	LoadStep             float64 `json:"load_step"`                  // power frac step
 	AmbientStepC    float64            `json:"ambient_step_c"`
 	StableSec       float64            `json:"stable_sec"`
 	SettleSec       float64            `json:"settle_sec"`
@@ -100,6 +101,9 @@ func SaveJSON(path string, v any) error {
 func (g *GroupsConfig) Defaults() {
 	if g.CommitPWMThresh == 0 {
 		g.CommitPWMThresh = 0.10
+	}
+	if g.CommitPWMThreshUnder == 0 {
+		g.CommitPWMThreshUnder = 0.05
 	}
 	if g.LoadStep == 0 {
 		g.LoadStep = 0.15

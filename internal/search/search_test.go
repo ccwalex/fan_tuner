@@ -57,6 +57,42 @@ func TestShouldCommitUnder(t *testing.T) {
 	if ShouldCommitUnder(uRef, high, 0.10, 0, false) {
 		t.Fatal("duty above ref blocks commit")
 	}
+	small := []float64{0.44, 0.44}
+	if ShouldCommitUnder(uRef, small, 0.10, 0, false) {
+		t.Fatal("6% drop should not meet 10% over-target gate")
+	}
+	if !ShouldCommitUnder(uRef, small, 0.05, 0, false) {
+		t.Fatal("6% drop should meet 5% under-target gate")
+	}
+}
+
+func TestPickTrialMode(t *testing.T) {
+	if PickTrialMode(true, false, true) != TrialOver {
+		t.Fatal("miss wins over under")
+	}
+	if PickTrialMode(false, true, true) != TrialOver {
+		t.Fatal("hot wins over under")
+	}
+	if PickTrialMode(false, false, true) != TrialUnder {
+		t.Fatal("under when cool")
+	}
+	if PickTrialMode(false, false, false) != TrialExplore {
+		t.Fatal("explore when not under")
+	}
+}
+
+func TestSuggestTrialUnderStepsEnoughToCommit(t *testing.T) {
+	uRef := []float64{0.60, 0.60, 0.60, 0.60, 0.75}
+	for seed := int64(0); seed < 80; seed++ {
+		s := NewState(uRef, 1, seed, TrialUnder, nil)
+		cand := s.SuggestTrial()
+		if !ShouldCommitUnder(uRef, cand, 0.05, 0, false) {
+			t.Fatalf("under proposal should meet 5%% under-commit gate seed=%d cand=%v", seed, cand)
+		}
+		if !ShouldCommitUnder(uRef, cand, 0.10, 0, false) {
+			t.Fatalf("under proposal should meet 10%% gate seed=%d cand=%v", seed, cand)
+		}
+	}
 }
 
 func TestSuggestTrialRespectsMinPWM(t *testing.T) {
@@ -79,7 +115,7 @@ func TestDutiesNotAboveRef(t *testing.T) {
 	if DutiesNotAboveRef(uRef, []float64{0.51, 0.6}) {
 		t.Fatal("above ref should fail")
 	}
-	if DutiesNotAboveRef(uRef, []float64{0.5, 0.59}) {
+	if !DutiesNotAboveRef(uRef, []float64{0.5, 0.59}) {
 		t.Fatal("below ref should pass")
 	}
 }
