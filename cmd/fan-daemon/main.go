@@ -69,6 +69,9 @@ func main() {
 			OnGroups: func(g config.GroupsConfig) {
 				d.ApplyGroupsMinPWM(g)
 			},
+			OnTargets: func(g config.GroupsConfig) {
+				_ = d.ApplyTargets(g.TempTargetsC, g.TempHardCapC)
+			},
 		}
 		go func() {
 			fmt.Println("GPU curve UI:", "http://"+*webAddr)

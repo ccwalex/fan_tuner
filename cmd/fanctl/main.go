@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/alexpy/fan_optimizer/internal/config"
@@ -34,6 +36,10 @@ func main() {
 	switch cmd {
 	case "too-loud", "too-hot", "observe", "seed-done":
 		send(*socket, map[string]string{"cmd": cmd})
+	case "status":
+		send(*socket, map[string]string{"cmd": "status"})
+	case "target":
+		setTargets(*socket, *groupsPath, args[1:])
 	case "gpu":
 		if len(args) < 2 {
 			fmt.Fprintln(os.Stderr, "usage: fanctl gpu set --config path")
@@ -99,14 +105,114 @@ func send(socket string, msg map[string]string) {
 	defer conn.Close()
 	b, _ := json.Marshal(msg)
 	_, _ = conn.Write(b)
-	buf := make([]byte, 256)
-	n, _ := conn.Read(buf)
-	fmt.Println(string(buf[:n]))
+	out, err := io.ReadAll(conn)
+	if err != nil && len(out) == 0 {
+		fmt.Fprintln(os.Stderr, "read:", err)
+		os.Exit(1)
+	}
+	fmt.Println(string(out))
+}
+
+// setTargets parses "cpu=80 gpu0=82 hard:cpu=95" style args, persists to the
+// groups JSON, and pushes the change to the running daemon. A "hard:" prefix
+// marks a hard-cap value; --hard makes every unprefixed value a cap.
+func setTargets(socket, groupsPath string, args []string) {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, `usage: fanctl target [--hard] [--no-save] cpu=80 gpu0=82 gpu1=82
+       fanctl target cpu=85 gpu0=85 hard:gpu0=92   # raise target and its cap together`)
+		os.Exit(1)
+	}
+	var targets, hard config.TempTargets
+	hardDefault := false
+	save := true
+	for _, a := range args {
+		switch a {
+		case "--hard":
+			hardDefault = true
+			continue
+		case "--no-save":
+			save = false
+			continue
+		}
+		isHard := hardDefault
+		if rest, ok := strings.CutPrefix(a, "hard:"); ok {
+			isHard = true
+			a = rest
+		} else if rest, ok := strings.CutPrefix(a, "target:"); ok {
+			isHard = false
+			a = rest
+		}
+		k, v, ok := strings.Cut(a, "=")
+		if !ok {
+			fmt.Fprintf(os.Stderr, "bad arg %q (want sensor=value or hard:sensor=value)\n", a)
+			os.Exit(1)
+		}
+		var f float64
+		if _, err := fmt.Sscanf(v, "%f", &f); err != nil {
+			fmt.Fprintf(os.Stderr, "bad value %q for %s\n", v, k)
+			os.Exit(1)
+		}
+		dst := &targets
+		if isHard {
+			dst = &hard
+		}
+		switch strings.ToLower(k) {
+		case "cpu":
+			dst.CPU = f
+		case "gpu0":
+			dst.GPU0 = f
+		case "gpu1":
+			dst.GPU1 = f
+		default:
+			fmt.Fprintf(os.Stderr, "unknown sensor %q (cpu, gpu0, gpu1)\n", k)
+			os.Exit(1)
+		}
+	}
+
+	if save {
+		var cfg config.GroupsConfig
+		if err := config.LoadJSON(groupsPath, &cfg); err != nil {
+			fmt.Fprintln(os.Stderr, "groups:", err)
+			os.Exit(1)
+		}
+		cfg.Defaults()
+		if err := cfg.MergeTargets(targets, hard); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			fmt.Fprintln(os.Stderr, "hint: set the hard cap in the same call, e.g. hard:cpu=95")
+			os.Exit(1)
+		}
+		if err := config.SaveJSON(groupsPath, cfg); err != nil {
+			fmt.Fprintln(os.Stderr, "save:", err)
+			os.Exit(1)
+		}
+		fmt.Printf("saved %s: targets cpu=%.0f gpu0=%.0f gpu1=%.0f (hard cpu=%.0f gpu0=%.0f gpu1=%.0f)\n",
+			groupsPath,
+			cfg.TempTargetsC.CPU, cfg.TempTargetsC.GPU0, cfg.TempTargetsC.GPU1,
+			cfg.TempHardCapC.CPU, cfg.TempHardCapC.GPU0, cfg.TempHardCapC.GPU1)
+	}
+
+	msg := map[string]string{"cmd": "set-targets"}
+	add := func(key string, v float64) {
+		if v > 0 {
+			msg[key] = fmt.Sprintf("%g", v)
+		}
+	}
+	add("cpu", targets.CPU)
+	add("gpu0", targets.GPU0)
+	add("gpu1", targets.GPU1)
+	add("cpu_hard", hard.CPU)
+	add("gpu0_hard", hard.GPU0)
+	add("gpu1_hard", hard.GPU1)
+	send(socket, msg)
 }
 
 func usage() {
 	fmt.Println(`fanctl commands:
   discover [out.json]   — scan hwmon, one group per PWM (daisy-chained fans share one PWM)
+  status                — live temps, duties, targets, current control action
+  target cpu=85 gpu0=85 hard:gpu0=92
+                        — raise/lower temp targets (saved to groups JSON + applied live)
+                          hard:sensor=N sets that sensor's hard cap in the same call
   too-loud
   too-hot
   observe

@@ -169,6 +169,77 @@ func (g *GroupsConfig) MinPWMSlice(n int) []float64 {
 	return out
 }
 
+// MergeTargets applies nonzero temp targets / hard caps from src (other fields unchanged).
+// A zero field means "leave unchanged" so callers can patch one sensor at a time.
+func (g *GroupsConfig) MergeTargets(src, hard TempTargets) error {
+	merged := g.TempTargetsC
+	mergedHard := g.TempHardCapC
+	patch := func(dst *float64, v float64, name string) error {
+		if v == 0 {
+			return nil
+		}
+		if v < minTargetC || v > maxTargetC {
+			return fmt.Errorf("%s target %.1f°C out of range (%.0f..%.0f)", name, v, minTargetC, maxTargetC)
+		}
+		*dst = v
+		return nil
+	}
+	for _, f := range []struct {
+		dst  *float64
+		v    float64
+		name string
+	}{
+		{&merged.CPU, src.CPU, "cpu"},
+		{&merged.GPU0, src.GPU0, "gpu0"},
+		{&merged.GPU1, src.GPU1, "gpu1"},
+	} {
+		if err := patch(f.dst, f.v, f.name); err != nil {
+			return err
+		}
+	}
+	for _, f := range []struct {
+		dst  *float64
+		v    float64
+		name string
+	}{
+		{&mergedHard.CPU, hard.CPU, "cpu"},
+		{&mergedHard.GPU0, hard.GPU0, "gpu0"},
+		{&mergedHard.GPU1, hard.GPU1, "gpu1"},
+	} {
+		if err := patch(f.dst, f.v, f.name); err != nil {
+			return err
+		}
+	}
+	if err := checkTargetBelowCap(merged, mergedHard); err != nil {
+		return err
+	}
+	g.TempTargetsC = merged
+	g.TempHardCapC = mergedHard
+	return nil
+}
+
+const (
+	minTargetC = 30.0
+	maxTargetC = 110.0
+)
+
+// checkTargetBelowCap requires target < hard cap on every configured sensor.
+func checkTargetBelowCap(t, cap TempTargets) error {
+	for _, f := range []struct {
+		target, cap float64
+		name        string
+	}{
+		{t.CPU, cap.CPU, "cpu"},
+		{t.GPU0, cap.GPU0, "gpu0"},
+		{t.GPU1, cap.GPU1, "gpu1"},
+	} {
+		if f.target > 0 && f.cap > 0 && f.target >= f.cap {
+			return fmt.Errorf("%s target %.1f°C must stay below hard cap %.1f°C", f.name, f.target, f.cap)
+		}
+	}
+	return nil
+}
+
 // MergeGroupMinPWM updates min_pwm for groups named in updates (other fields unchanged).
 func (g *GroupsConfig) MergeGroupMinPWM(updates []GroupPWM) error {
 	byName := make(map[string]float64, len(updates))

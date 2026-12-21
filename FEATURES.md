@@ -95,7 +95,7 @@ Per-GPU parameters (JSON + web UI):
 
 Mode `nvidia-auto` defers to the driver where configured; `curve` drives fan duty through the backend. Bayesian / profile search **never** writes GPU curve fields.
 
-**Web UI** (`-web` on daemon or `fan-web`): localhost sliders and canvas preview for the GPU curve; save writes `gpu_curve.json` and signals reload (`reload-gpu` over the Unix socket). A separate card edits **per-group `min_pwm`** floors on case/CPU groups (`groups.json`); save merges only those fields and signals `reload-groups`.
+**Web UI** (`-web` on daemon or `fan-web`): localhost sliders and canvas preview for the GPU curve; save writes `gpu_curve.json` and signals reload (`reload-gpu` over the Unix socket). A separate card edits **per-group `min_pwm`** floors on case/CPU groups (`groups.json`); save merges only those fields and signals `reload-groups`. A **Temp targets** card edits per-sensor targets and hard caps, which are validated (target must stay below cap, 30–110 °C) and applied live without a restart. A **Live status** card polls `/api/status`, which proxies the daemon's `status` command over the socket.
 
 ## Human feedback
 
@@ -103,6 +103,8 @@ Unix socket commands (also via `fanctl`):
 
 | Command | Effect |
 |---------|--------|
+| `status` | Return live snapshot: mode, action, temps, targets, duties, load |
+| `target` | Raise/lower `temp_targets_c` and `temp_hard_cap_c` (persists + applies live) |
 | `too-loud` | Increases noise penalty; optimizer favors quieter duty splits |
 | `too-hot` | Increases search aggressiveness; tightens effective temp targets |
 | `observe` | Return to BIOS snapshot seeding for current context |

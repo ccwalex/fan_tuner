@@ -23,6 +23,20 @@
 <body>
   <h1>fan_optimizer</h1>
   <p style="color:#9aa0a6;font-size:0.9rem">Adjust sliders and save to apply. GPU curve is human-only; case fans use optimizer + optional min PWM floor.</p>
+  <div class="card" id="statusCard">
+    <div class="row" style="justify-content:space-between">
+      <h2 style="margin:0 0 0.5rem;font-size:1rem;font-weight:600">Live status</h2>
+      <span style="font-size:0.75rem;color:#6b7280" id="statusAge"></span>
+    </div>
+    <div id="liveStatus" style="font-size:0.85rem;color:#9aa0a6">waiting for daemon…</div>
+  </div>
+  <div class="card" id="targetsCard">
+    <h2 style="margin:0 0 0.5rem;font-size:1rem;font-weight:600">Temp targets</h2>
+    <p style="color:#9aa0a6;font-size:0.85rem;margin:0 0 0.75rem">Raise a target to let the optimizer accept a warmer, quieter system. Hard cap is the fail-safe (fans 100%).</p>
+    <div id="targetSliders"></div>
+    <button type="button" id="saveTargets">Save targets</button>
+    <div class="status" id="statusTargets"></div>
+  </div>
   <div class="card" id="caseCard">
     <h2 style="margin:0 0 0.5rem;font-size:1rem;font-weight:600">Case / CPU min PWM</h2>
     <p style="color:#9aa0a6;font-size:0.85rem;margin:0 0 0.75rem">Per fan group duty floor (0% = optimizer may stop the fan). Does not change learned profile knots.</p>
@@ -72,6 +86,7 @@
       document.getElementById('mode').onchange = () => { cfg.mode = document.getElementById('mode').value; draw(); };
       document.getElementById('save').onclick = save;
       document.getElementById('saveGroups').onclick = saveGroups;
+      document.getElementById('saveTargets').onclick = saveTargets;
     }
     function pctFromMin(m) { return Math.round((m ?? 0) * 100); }
     function minFromPct(p) { return Math.max(0, Math.min(1, p / 100)); }
@@ -223,9 +238,103 @@
       document.getElementById('status').textContent = j.ok ? 'Saved and applied.' : (j.error || 'Failed');
       if (j.ok) await load();
     }
+    // ---- temp targets ----
+    let targetsCfg = { temp_targets_c: {}, temp_hard_cap_c: {} };
+    const targetSensors = ['cpu', 'gpu0', 'gpu1'];
+    function renderTargetSliders() {
+      const root = document.getElementById('targetSliders');
+      root.innerHTML = '';
+      targetSensors.forEach(s => {
+        ['temp_targets_c', 'temp_hard_cap_c'].forEach(key => {
+          const isHard = key === 'temp_hard_cap_c';
+          const id = 'tg_' + key + '_' + s;
+          const label = document.createElement('label');
+          label.htmlFor = id;
+          const val = document.createElement('span');
+          val.className = 'val';
+          val.id = id + '_v';
+          const cur = Math.round(targetsCfg[key]?.[s] ?? 0);
+          val.textContent = cur ? cur + '°C' : '—';
+          label.appendChild(document.createTextNode(
+            s.toUpperCase() + (isHard ? ' hard cap ' : ' target ')));
+          label.appendChild(val);
+          const input = document.createElement('input');
+          input.type = 'range';
+          input.id = id;
+          input.min = isHard ? 60 : 45;
+          input.max = isHard ? 110 : 100;
+          input.step = 1;
+          input.value = cur || (isHard ? 90 : 75);
+          input.oninput = () => {
+            targetsCfg[key] = targetsCfg[key] || {};
+            targetsCfg[key][s] = +input.value;
+            val.textContent = input.value + '°C';
+          };
+          root.appendChild(label);
+          root.appendChild(input);
+        });
+      });
+    }
+    async function loadTargets() {
+      try {
+        const r = await fetch('/api/targets');
+        if (!r.ok) { document.getElementById('targetsCard').style.display = 'none'; return; }
+        targetsCfg = await r.json();
+        if (!targetsCfg.temp_targets_c) targetsCfg.temp_targets_c = {};
+        if (!targetsCfg.temp_hard_cap_c) targetsCfg.temp_hard_cap_c = {};
+        renderTargetSliders();
+      } catch (_) {
+        document.getElementById('targetsCard').style.display = 'none';
+      }
+    }
+    async function saveTargets() {
+      const r = await fetch('/api/targets', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          temp_targets_c: targetsCfg.temp_targets_c,
+          temp_hard_cap_c: targetsCfg.temp_hard_cap_c
+        })
+      });
+      const j = await r.json();
+      document.getElementById('statusTargets').textContent = j.ok ? 'Saved and applied.' : (j.error || 'Failed');
+      if (j.ok) { await loadTargets(); await pollStatus(); }
+    }
+    // ---- live status ----
+    function fmtTemps(t, targets) {
+      return targetSensors.map(s => {
+        const v = t?.[s];
+        if (v === undefined) return s.toUpperCase() + ' —';
+        const lim = targets?.[s];
+        const hot = lim && v > lim;
+        return s.toUpperCase() + ' ' + v + '°' + (hot ? '▲' : '');
+      }).join('  ');
+    }
+    async function pollStatus() {
+      const el = document.getElementById('liveStatus');
+      try {
+        const r = await fetch('/api/status');
+        const s = await r.json();
+        if (!r.ok) throw new Error(s.error || 'unavailable');
+        const lines = [];
+        lines.push('mode ' + s.mode + (s.in_trial ? ' · in trial' : '') + ' · ' + s.knots + ' knots · up ' + s.uptime_sec + 's');
+        lines.push('action: ' + (s.action || '—'));
+        if (s.temps_c) lines.push('temps: ' + fmtTemps(s.temps_c, s.targets_c) + '  (ambient ' + s.ambient_c + '°)');
+        if (s.targets_c) lines.push('targets: ' + fmtTemps(s.targets_c) + '   hard: ' + fmtTemps(s.hard_cap_c));
+        if (s.groups) lines.push('duties: ' + s.groups.map(g => (g.name || 'g') + ' ' + g.duty_pct + '%').join('  '));
+        if (s.load_frac) lines.push('load: cpu ' + s.load_frac.cpu + ' gpu0 ' + s.load_frac.gpu0 + ' gpu1 ' + s.load_frac.gpu1);
+        if (s.trial_mode) lines.push('trial: ' + s.trial_mode);
+        el.innerHTML = lines.map(l => '<div>' + l.replace(/&/g, '&amp;').replace(/</g, '&lt;') + '</div>').join('');
+        document.getElementById('statusAge').textContent = 'updated ' + new Date().toLocaleTimeString();
+      } catch (e) {
+        el.textContent = 'daemon not reachable (' + e.message + ')';
+      }
+    }
     bind();
+    loadTargets();
     loadGroups();
     load();
+    pollStatus();
+    setInterval(pollStatus, 2000);
   </script>
 </body>
 </html>

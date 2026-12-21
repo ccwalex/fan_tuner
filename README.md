@@ -53,6 +53,8 @@ Stdlib HTTP only, bind localhost by default.
 
 Open http://127.0.0.1:8765 — case-fan **min PWM** sliders per group, plus GPU sliders for `t_on`, `t_off`, min duty, `t_full`, scale, ramp slew. Preview curve chart. **Save** writes the relevant JSON and reloads the daemon (`reload-groups` / `reload-gpu`).
 
+The page also has a **Temp targets** card (per-sensor target and hard cap, applied live) and a **Live status** card that polls the daemon every 2 s and shows mode, current action, temps vs targets, duties, and load.
+
 **Standalone** (daemon must already be running for apply via socket):
 
 ```bash
@@ -64,11 +66,25 @@ Do not expose the UI on `0.0.0.0` without a reverse proxy and auth.
 ## fanctl
 
 ```bash
+fanctl status                          # live temps, duties, targets, current action
+fanctl target cpu=85 gpu0=85 gpu1=85   # raise targets (saved to JSON + applied live)
+fanctl target cpu=88 hard:cpu=98       # raise a target and its hard cap together
 fanctl too-loud
 fanctl too-hot
 fanctl observe
 fanctl gpu set --config config/gpu_curve.json
 ```
+
+`fanctl status` prints the daemon's live snapshot as JSON: mode, uptime, what the
+control loop is currently doing (`action`), per-sensor temps with the active
+targets and hard caps, per-group duties and `min_pwm` floors, normalized load,
+and the human feedback knobs.
+
+**Raising targets**: `temp_targets_c` must stay below `temp_hard_cap_c`, so a
+raise that crosses the cap has to move both — use `hard:cpu=98` in the same
+command. The daemon applies the change on the next tick; no restart needed.
+You can also edit `config/groups.example.json` and run `fanctl target` or
+restart, or use the web UI's **Temp targets** card.
 
 ## systemd
 

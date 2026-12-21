@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"time"
@@ -22,6 +23,7 @@ type Server struct {
 	SocketPath string
 	OnApply    func(cfg config.GPUCurveConfig)
 	OnGroups   func(cfg config.GroupsConfig)
+	OnTargets  func(cfg config.GroupsConfig)
 }
 
 // Run starts HTTP server until ctx done.
@@ -37,11 +39,14 @@ func (s *Server) Run(ctx context.Context) error {
 	})
 	mux.HandleFunc("/api/gpu-curve", s.handleGPUCurve)
 	mux.HandleFunc("/api/groups", s.handleGroups)
+	mux.HandleFunc("/api/targets", s.handleTargets)
+	mux.HandleFunc("/api/status", s.handleStatus)
 
 	srv := &http.Server{Addr: s.Addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		<-ctx.Done()
-		sh, _ := context.WithTimeout(context.Background(), 3*time.Second)
+		sh, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
 		_ = srv.Shutdown(sh)
 	}()
 	return srv.ListenAndServe()
@@ -175,4 +180,95 @@ func notifyDaemonGroups(socketPath, groupsPath string) error {
 	msg, _ := json.Marshal(map[string]string{"cmd": "reload-groups", "path": groupsPath})
 	_, err = conn.Write(msg)
 	return err
+}
+
+// targetsAPI is the wire format for /api/targets.
+type targetsAPI struct {
+	TargetsC   config.TempTargets `json:"temp_targets_c"`
+	HardCapC   config.TempTargets `json:"temp_hard_cap_c"`
+	UndercoolC float64            `json:"undercool_margin_c,omitempty"`
+}
+
+func (s *Server) handleTargets(w http.ResponseWriter, r *http.Request) {
+	if s.GroupsPath == "" {
+		http.Error(w, "groups path not configured", http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	switch r.Method {
+	case http.MethodGet:
+		var cfg config.GroupsConfig
+		if err := config.LoadJSON(s.GroupsPath, &cfg); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		}
+		cfg.Defaults()
+		_ = json.NewEncoder(w).Encode(targetsAPI{
+			TargetsC: cfg.TempTargetsC, HardCapC: cfg.TempHardCapC,
+			UndercoolC: cfg.UndercoolMarginC,
+		})
+	case http.MethodPost:
+		var body targetsAPI
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		}
+		var cfg config.GroupsConfig
+		if err := config.LoadJSON(s.GroupsPath, &cfg); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		}
+		cfg.Defaults()
+		if err := cfg.MergeTargets(body.TargetsC, body.HardCapC); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		}
+		if err := config.SaveJSON(s.GroupsPath, cfg); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		}
+		if s.OnTargets != nil {
+			s.OnTargets(cfg)
+		}
+		if s.SocketPath != "" {
+			_ = notifyDaemonGroups(s.SocketPath, s.GroupsPath)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+// handleStatus proxies the daemon's live status document over the socket.
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if s.SocketPath == "" {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "no daemon socket configured"})
+		return
+	}
+	conn, err := net.DialTimeout("unix", s.SocketPath, 2*time.Second)
+	if err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "daemon not reachable: " + err.Error()})
+		return
+	}
+	defer conn.Close()
+	_, _ = conn.Write([]byte(`{"cmd":"status"}`))
+	b, err := io.ReadAll(conn)
+	if err != nil {
+		w.WriteHeader(http.StatusBadGateway)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+	_, _ = w.Write(b)
 }
