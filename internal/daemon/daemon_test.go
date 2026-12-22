@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"math"
 	"path/filepath"
 	"testing"
 	"time"
@@ -104,4 +105,76 @@ func TestSimSettlesOnLearnedRegime(t *testing.T) {
 	if cpuFinal <= 0.21 {
 		t.Fatalf("cpu cooler duty %f never stepped up from the seed", cpuFinal)
 	}
+}
+
+// TestHardCapForcesGPUFans pins the GPU fans at 100% while the hard cap is
+// active. The hard-cap branch returns before the GPU curve tick, so without
+// this the GPU fans freeze at their last duty and GPU temps run away.
+func TestHardCapForcesGPUFans(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.GroupsConfig{
+		Groups: []config.GroupPWM{
+			{Name: "a"},
+			{Name: "b"},
+			{Name: "c"},
+			{Name: "d"},
+			{Name: "cpu", MinPWM: 0.2},
+		},
+		TDPWatts:        config.TDPLimits{CPU: 250, GPU0: 450, GPU1: 450},
+		TempTargetsC:    config.TempTargets{CPU: 75, GPU0: 78, GPU1: 78},
+		TempHardCapC:    config.TempTargets{CPU: 95, GPU0: 83, GPU1: 83},
+		StableSec:       0.02,
+		SettleSec:       0.04,
+		TickHz:          0.5,
+		SocketPath:      filepath.Join(dir, "fan-daemon.sock"),
+		DataDir:         dir,
+		CommitPWMThresh: 0.10,
+	}
+	cfg.Defaults()
+
+	be := sensors.NewSim(cfg, 7)
+	prof, err := profile.NewProfile(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := New(cfg, config.GPUCurveConfig{Mode: "curve"}, prof, feedback.New(config.HumanConfig{}), be)
+	be.SetSimLoad(0.2, 0.5, 0.5)
+
+	ctx := context.Background()
+	capTicks, maxGPU := 0, 0.0
+	recovered := false
+	for i := 0; i < 300; i++ {
+		if err := d.tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		r, _ := be.Read(ctx)
+		gpu := math.Max(r.Temps["gpu0"], r.Temps["gpu1"])
+		if gpu > maxGPU {
+			maxGPU = gpu
+		}
+		d.statusMu.Lock()
+		capped := d.snap.action == "hard cap hit — fans at 100%"
+		d.statusMu.Unlock()
+		if capped {
+			capTicks++
+			if p0, p1 := be.GPUFanPct(0), be.GPUFanPct(1); p0 < 100 || p1 < 100 {
+				t.Fatalf("hard cap active but GPU fans at %f/%f", p0, p1)
+			}
+		}
+		if capTicks > 0 && !capped && gpu < 83 {
+			recovered = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if capTicks == 0 {
+		t.Fatal("hard cap never engaged; test load did not trip it")
+	}
+	if !recovered {
+		t.Fatalf("GPU temps never recovered below cap after forced fans (max %f)", maxGPU)
+	}
+	if maxGPU > 200 {
+		t.Fatalf("GPU temps ran away to %f before the forced fans caught up", maxGPU)
+	}
+	t.Logf("capTicks=%d maxGPU=%.1f", capTicks, maxGPU)
 }

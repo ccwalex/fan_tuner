@@ -54,6 +54,7 @@ type Daemon struct {
 	underFails     int       // consecutive under probes that failed to settle
 	underScale     float64   // shrink factor applied to underStep after failures
 	underHoldUntil time.Time
+	capHold        bool // stay at the cap vector until temps settle below it
 	prevTemps      map[string]float64
 	obsPath        string
 	seedDone       bool
@@ -166,7 +167,25 @@ func (d *Daemon) tick(ctx context.Context) error {
 	}
 
 	stable := d.loadStable(x)
-	if sensors.OverHardCap(read.Temps, hardCap) {
+	overCap := sensors.OverHardCap(read.Temps, hardCap)
+	if !overCap && d.capHold {
+		// Cap hysteresis: a single reading below the cap mid-transient is not
+		// safe to resume control from — hold the full-speed vector until every
+		// temp has settled below the cap with margin.
+		if d.belowCapWithMargin(read.Temps, hardCap) && d.tempsSettled(read) {
+			d.capHold = false
+		} else {
+			ones := make([]float64, n)
+			for i := range ones {
+				ones[i] = 1
+			}
+			copy(d.uApply, ones)
+			d.applyCapVector(n)
+			return nil
+		}
+	}
+	if overCap {
+		d.capHold = true
 		ones := make([]float64, n)
 		for i := range ones {
 			ones[i] = 1
@@ -211,9 +230,7 @@ func (d *Daemon) tick(ctx context.Context) error {
 		}
 		copy(d.uApply, ones)
 		d.setAction("hard cap hit — fans at 100%")
-		for i := 0; i < n; i++ {
-			_ = d.writeGroupDuty(i, 1)
-		}
+		d.applyCapVector(n)
 		return nil
 	}
 
@@ -502,6 +519,37 @@ func (d *Daemon) underConverged() {
 	d.underFails = 0
 	d.underScale = 0
 	d.underHoldUntil = time.Now().Add(8 * d.settleDuration())
+}
+
+// applyCapVector pins case fans and GPU fans at full speed. The hard-cap
+// branch returns before the normal GPU curve tick, so the GPU fans must be
+// forced here or their last (possibly zero) duty freezes in place while the
+// cap is active.
+func (d *Daemon) applyCapVector(n int) {
+	for i := 0; i < n; i++ {
+		_ = d.writeGroupDuty(i, 1)
+	}
+	d.GPUCtl.ForceAll(100)
+	for i := range d.GPUCtl.Duty {
+		_ = d.Backend.WriteGPUFan(i, 100)
+	}
+}
+
+// belowCapWithMargin reports whether every capped temp sits at least
+// hardCapReleaseMarginC below its hard cap.
+func (d *Daemon) belowCapWithMargin(temps map[string]float64, cap config.TempTargets) bool {
+	const hardCapReleaseMarginC = 3
+	checks := map[string]float64{"cpu": cap.CPU, "gpu0": cap.GPU0, "gpu1": cap.GPU1}
+	for k, lim := range checks {
+		if lim <= 0 {
+			continue
+		}
+		t, ok := temps[k]
+		if !ok || t >= lim-hardCapReleaseMarginC {
+			return false
+		}
+	}
+	return true
 }
 
 // tempsRising reports whether any monitored temp climbed more than

@@ -15,8 +15,16 @@ type Store struct {
 	TooHot  bool
 }
 
-// New returns default human config.
+// New returns default human config. Unset knobs are defaulted: zero search
+// aggression would zero every trial step in search.SuggestTrial, silently
+// disabling both step-up and step-down search.
 func New(h config.HumanConfig) *Store {
+	if h.SearchAggression <= 0 {
+		h.SearchAggression = 1
+	}
+	if h.NoiseWeight <= 0 {
+		h.NoiseWeight = 1
+	}
 	return &Store{H: h}
 }
 
