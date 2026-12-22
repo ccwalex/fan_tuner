@@ -1,10 +1,88 @@
 package sensors
 
 import (
+	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/alexpy/fan_optimizer/internal/config"
 )
+
+func TestHwmonDirResolvesChipName(t *testing.T) {
+	root := t.TempDir()
+	old := hwmonRoot
+	hwmonRoot = root
+	t.Cleanup(func() { hwmonRoot = old })
+
+	for _, d := range []struct{ dir, name string }{
+		{"hwmon3", "coretemp"},
+		{"hwmon4", "nct6687"},
+	} {
+		p := filepath.Join(root, d.dir)
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(p, "name"), []byte(d.name+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("hwmonN passes through", func(t *testing.T) {
+		if got, want := hwmonDir("hwmon4"), filepath.Join(root, "hwmon4"); got != want {
+			t.Fatalf("got %q want %q", got, want)
+		}
+	})
+	t.Run("chip name resolves to its hwmon dir", func(t *testing.T) {
+		if got, want := hwmonDir("nct6687"), filepath.Join(root, "hwmon4"); got != want {
+			t.Fatalf("got %q want %q", got, want)
+		}
+	})
+	t.Run("unknown name falls back to class path", func(t *testing.T) {
+		if got, want := hwmonDir("bogus"), filepath.Join(root, "bogus"); got != want {
+			t.Fatalf("got %q want %q", got, want)
+		}
+	})
+}
+
+// fan%d_input is the real sysfs RPM file; fan%d does not exist.
+func TestReadUsesFanInput(t *testing.T) {
+	root := t.TempDir()
+	old := hwmonRoot
+	hwmonRoot = root
+	t.Cleanup(func() { hwmonRoot = old })
+
+	chip := filepath.Join(root, "hwmon4")
+	if err := os.MkdirAll(chip, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(chip, "name"), []byte("nct6687\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(chip, "pwm1"), []byte("128\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(chip, "fan1_input"), []byte("1110\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	l := &Linux{Groups: config.GroupsConfig{Groups: []config.GroupPWM{{
+		Name:     "cpu_cooler",
+		Channels: []config.PWMChan{{Hwmon: "nct6687", PWM: 1}},
+	}}}}
+	l.Groups.Defaults()
+
+	r, err := l.Read(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := r.RPMs[0], 1110.0; got != want {
+		t.Fatalf("rpm got %v want %v", got, want)
+	}
+	if got, want := r.PWMDuties[0], 128.0/255.0; got != want {
+		t.Fatalf("duty got %v want %v", got, want)
+	}
+}
 
 func TestUnderTarget(t *testing.T) {
 	targets := config.TempTargets{CPU: 75, GPU0: 78, GPU1: 0}

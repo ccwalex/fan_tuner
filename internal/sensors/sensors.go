@@ -96,12 +96,13 @@ func (l *Linux) Read(ctx context.Context) (Reading, error) {
 	for i, g := range l.Groups.Groups {
 		if len(g.Channels) > 0 {
 			ch := g.Channels[0]
-			p := filepath.Join("/sys/class/hwmon", ch.Hwmon, fmt.Sprintf("pwm%d", ch.PWM))
+			base := hwmonDir(ch.Hwmon)
+			p := filepath.Join(base, fmt.Sprintf("pwm%d", ch.PWM))
 			if b, err := os.ReadFile(p); err == nil {
 				v, _ := strconv.Atoi(strings.TrimSpace(string(b)))
 				duties[i] = float64(v) / 255.0
 			}
-			fan := filepath.Join("/sys/class/hwmon", ch.Hwmon, fmt.Sprintf("fan%d", ch.PWM))
+			fan := filepath.Join(base, fmt.Sprintf("fan%d_input", ch.PWM))
 			if b, err := os.ReadFile(fan); err == nil {
 				rpms[i], _ = strconv.ParseFloat(strings.TrimSpace(string(b)), 64)
 			}
@@ -145,8 +146,31 @@ func splitCSV(s string) []string {
 	return strings.Split(s, ", ")
 }
 
+// hwmonRoot is the sysfs hwmon class directory; a variable so tests can point at a fake tree.
+var hwmonRoot = "/sys/class/hwmon"
+
+// hwmonDir resolves a sysfs hwmon directory from either "hwmonN" or a chip name (e.g. nct6687).
+// Configs may name the chip instead of the unstable hwmon index; resolve it via the chip's name file.
+func hwmonDir(hwmon string) string {
+	p := filepath.Join(hwmonRoot, hwmon)
+	if st, err := os.Stat(p); err == nil && st.IsDir() {
+		return p
+	}
+	matches, _ := filepath.Glob(filepath.Join(hwmonRoot, "hwmon*/name"))
+	for _, np := range matches {
+		b, err := os.ReadFile(np)
+		if err != nil {
+			continue
+		}
+		if strings.TrimSpace(string(b)) == hwmon {
+			return filepath.Dir(np)
+		}
+	}
+	return p
+}
+
 func readFirstTemp(hwmonPrefix, label string) (float64, error) {
-	matches, _ := filepath.Glob("/sys/class/hwmon/hwmon*/name")
+	matches, _ := filepath.Glob(filepath.Join(hwmonRoot, "hwmon*/name"))
 	for _, namePath := range matches {
 		dir := filepath.Dir(namePath)
 		nameB, _ := os.ReadFile(namePath)
@@ -186,10 +210,11 @@ func (l *Linux) WriteGroupDuty(group int, duty float64) error {
 	val := int(duty * 255)
 	g := groups.Groups[group]
 	for _, ch := range g.Channels {
-		base := filepath.Join("/sys/class/hwmon", ch.Hwmon)
+		base := hwmonDir(ch.Hwmon)
 		enable := filepath.Join(base, fmt.Sprintf("pwm%d_enable", ch.PWM))
 		_ = os.WriteFile(enable, []byte("1"), 0644)
 		pwm := filepath.Join(base, fmt.Sprintf("pwm%d", ch.PWM))
+		_ = os.Chmod(pwm, 0644)
 		if err := os.WriteFile(pwm, []byte(strconv.Itoa(val)), 0644); err != nil {
 			return err
 		}
@@ -214,7 +239,7 @@ func (l *Linux) WriteGPUFan(gpu int, pct float64) error {
 func (l *Linux) ReleaseControl() error {
 	for _, g := range l.Groups.Groups {
 		for _, ch := range g.Channels {
-			enable := filepath.Join("/sys/class/hwmon", ch.Hwmon, fmt.Sprintf("pwm%d_enable", ch.PWM))
+			enable := filepath.Join(hwmonDir(ch.Hwmon), fmt.Sprintf("pwm%d_enable", ch.PWM))
 			_ = os.WriteFile(enable, []byte("2"), 0644)
 		}
 	}
