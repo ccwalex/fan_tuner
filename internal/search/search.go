@@ -26,7 +26,29 @@ type State struct {
 	Mode       TrialMode
 	Aggression float64
 	RNG        *rand.Rand
-	Proposed   bool // under trials: single proposal held for settle
+	Proposed   bool // over/under trials: single proposal held for settle
+	// Phase is the over-trial A/B phase: 0 holds the base duty vector, 1
+	// holds the candidate. Each phase lasts one settle window so the commit
+	// decision compares two measured states instead of a transient against a
+	// counterfactual.
+	Phase int
+	// BaseOS is the target overshoot measured at the end of the base phase.
+	BaseOS float64
+	// Dir is the over-trial step direction: +1 steps up (more cooling),
+	// -1 steps down (quieter) to test whether the incumbent level is still
+	// needed.
+	Dir int
+	// StepScale shrinks the under-trial step after a failed probe, so the
+	// descent converges on the quietest safe level instead of retrying a
+	// too-deep step forever.
+	StepScale float64
+	// Extends counts how many extra settle windows an under candidate has
+	// been observed for while its temps were still moving toward
+	// equilibrium.
+	Extends int
+	// FailStreak counts consecutive over trials that failed to improve;
+	// it scales the next over step so a too-small step cannot stall.
+	FailStreak int
 }
 
 // NewState starts search around uRef.
@@ -40,6 +62,7 @@ func NewState(uRef []float64, aggression float64, seed int64, mode TrialMode, mi
 		Mode:       mode,
 		Aggression: aggression,
 		RNG:        rand.New(rand.NewSource(seed)),
+		Dir:        1,
 	}
 }
 
@@ -62,9 +85,11 @@ const (
 	underStep = 0.10
 )
 
-// SuggestTrial proposes the next duty vector (or returns frozen candidate for under trials).
+// SuggestTrial proposes the next duty vector. Over and under trials hold a
+// single proposal for the whole settle window so exactly one duty level is
+// tested per trial; explore keeps stepping each tick.
 func (s *State) SuggestTrial() []float64 {
-	if s.Mode == TrialUnder && s.Proposed {
+	if s.Mode != TrialExplore && s.Proposed {
 		return append([]float64(nil), s.UCandidate...)
 	}
 	n := len(s.URef)
@@ -72,16 +97,22 @@ func (s *State) SuggestTrial() []float64 {
 	step := exploreStep * s.Aggression
 	switch s.Mode {
 	case TrialOver:
+		up := step * (1 + 0.5*float64(s.FailStreak)) * float64(s.Dir)
 		if s.RNG.Float64() < 0.4 {
 			for i := range out {
-				out[i] = clampGroup(out[i]+step*2, s.minAt(i))
+				out[i] = clampGroup(out[i]+up*2, s.minAt(i))
 			}
 		} else {
 			g := s.RNG.Intn(n)
-			out[g] = clampGroup(out[g]+step*3, s.minAt(g))
+			out[g] = clampGroup(out[g]+up*3, s.minAt(g))
 		}
+		s.Proposed = true
 	case TrialUnder:
-		down := underStep * s.Aggression
+		scale := s.StepScale
+		if scale <= 0 {
+			scale = 1
+		}
+		down := underStep * s.Aggression * scale
 		if s.RNG.Float64() < 0.5 {
 			for i := range out {
 				out[i] = clampGroup(out[i]-down, s.minAt(i))
@@ -139,6 +170,28 @@ func Score(temps map[string]float64, targets config.TempTargets, tAmb, noiseWeig
 	return overshoot, quiet
 }
 
+// ScoreRaw is Score without chip-ambient compensation: plain overshoot
+// against the aggression-adjusted targets, matching the raw MissTarget and
+// UnderTarget checks that gate the trials. Trial commit criteria must use
+// this — with the compensated score, any state below target+8°C reads as
+// zero overshoot, so step-down trials would ratchet straight past the
+// configured target and oscillate around the compensated boundary instead
+// of settling.
+func ScoreRaw(temps map[string]float64, targets config.TempTargets, noiseWeight, rpmSum float64, agg float64) (overshoot float64, quiet float64) {
+	checks := map[string]float64{
+		"cpu":  targets.CPU - agg,
+		"gpu0": targets.GPU0 - agg,
+		"gpu1": targets.GPU1 - agg,
+	}
+	for key, limit := range checks {
+		if tv, ok := temps[key]; ok && tv > limit {
+			overshoot += tv - limit
+		}
+	}
+	quiet = noiseWeight * rpmSum / 1000
+	return overshoot, quiet
+}
+
 // ShouldCommit if candidate moved enough from uRef.
 func ShouldCommit(uRef, candidate []float64, thresh float64) bool {
 	const eps = 1e-9
@@ -158,12 +211,49 @@ func DutiesNotAboveRef(uRef, candidate []float64) bool {
 	return true
 }
 
-// ShouldCommitUnder applies commit rules for under-target step-down trials.
-func ShouldCommitUnder(uRef, candidate []float64, thresh float64, overshoot float64, miss bool) bool {
-	if miss || overshoot > 0 {
-		return false
+// OverOutcome classifies the result of an over-target A/B candidate phase.
+type OverOutcome int
+
+const (
+	// OverCommit: the tested step improved on the base phase and moved at
+	// least thresh; commit it as the cell's new reference.
+	OverCommit OverOutcome = iota
+	// OverEscalate: right direction, but the step shrank below the commit
+	// gate once clamped; retry the same direction with a bigger step.
+	OverEscalate
+	// OverFlipDown: stepping up bought nothing measurable; test whether the
+	// incumbent level is still needed.
+	OverFlipDown
+	// OverConverged: stepping down is measurably worse; the incumbent is the
+	// converged regime.
+	OverConverged
+)
+
+// EvaluateOverStep scores an over A/B candidate against its base phase.
+// Stepping up commits only on a strict overshoot improvement; stepping down
+// commits while the overshoot does not meaningfully worsen, so quieter
+// levels are preferred at equal comfort.
+func EvaluateOverStep(uRef, candidate []float64, thresh, osCand, osBase float64, dir int) OverOutcome {
+	improved := osCand < osBase
+	if dir < 0 {
+		improved = osCand <= osBase+0.1
 	}
-	return ShouldCommit(uRef, candidate, thresh) && DutiesNotAboveRef(uRef, candidate)
+	if !ShouldCommit(uRef, candidate, thresh) {
+		if improved {
+			return OverEscalate
+		}
+		if dir > 0 {
+			return OverFlipDown
+		}
+		return OverConverged
+	}
+	if improved {
+		return OverCommit
+	}
+	if dir > 0 {
+		return OverFlipDown
+	}
+	return OverConverged
 }
 
 func (s *State) minAt(i int) float64 {

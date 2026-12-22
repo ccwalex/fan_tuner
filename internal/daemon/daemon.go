@@ -22,6 +22,12 @@ import (
 	"github.com/alexpy/fan_optimizer/internal/sensors"
 )
 
+var debugTrials = os.Getenv("FAN_DEBUG_TRIALS") != ""
+
+// maxPhaseExtends bounds how many extra settle windows an under candidate
+// may be observed for while its temps settle toward equilibrium.
+const maxPhaseExtends = 3
+
 // Daemon runs the 0.5Hz control loop.
 type Daemon struct {
 	Groups   config.GroupsConfig
@@ -31,21 +37,28 @@ type Daemon struct {
 	Backend  sensors.Backend
 	GPUCtl   *gpucurve.Controller
 
-	mu            sync.Mutex
-	emaX          profile.LoadContext
-	stableSince   time.Time
-	stableAnchor  profile.LoadContext
-	search        *search.State
-	trialStart    time.Time
-	uApply        []float64
-	uRef          []float64
-	liveTweak     []float64
-	inTrial       bool
-	lastUnderAt   time.Time
-	obsPath       string
-	seedDone      bool
-	socketPath    string
-	startedAt     time.Time
+	mu             sync.Mutex
+	emaX           profile.LoadContext
+	stableSince    time.Time
+	stableAnchor   profile.LoadContext
+	search         *search.State
+	trialStart     time.Time
+	uApply         []float64
+	uRef           []float64
+	liveTweak      []float64
+	inTrial        bool
+	lastUnderAt    time.Time
+	overFails      int       // consecutive over trials that failed to improve
+	overDir        int       // over-trial step direction: +1 up, -1 down
+	overHoldUntil  time.Time // converged-regime backoff: no over trials before
+	underFails     int       // consecutive under probes that failed to settle
+	underScale     float64   // shrink factor applied to underStep after failures
+	underHoldUntil time.Time
+	prevTemps      map[string]float64
+	obsPath        string
+	seedDone       bool
+	socketPath     string
+	startedAt      time.Time
 
 	// statusMu guards snap only; the control loop stays lock-free and
 	// publishes what it is doing for `fanctl status` / the web UI.
@@ -75,10 +88,11 @@ func New(g config.GroupsConfig, gpu config.GPUCurveConfig, prof *profile.Profile
 	n := be.GroupCount()
 	return &Daemon{
 		Groups: g, GPU: gpu, Prof: prof, Feedback: fb, Backend: be,
-		GPUCtl:   gpucurve.New(gpu, 2),
-		uApply:   make([]float64, n),
-		uRef:     make([]float64, n),
-		obsPath:  filepath.Join(g.DataDir, "observations.jsonl"),
+		GPUCtl:     gpucurve.New(gpu, 2),
+		uApply:     make([]float64, n),
+		uRef:       make([]float64, n),
+		overDir:    1,
+		obsPath:    filepath.Join(g.DataDir, "observations.jsonl"),
 		socketPath: g.SocketPath,
 		startedAt:  time.Now(),
 		snap:       statusSnap{action: "starting"},
@@ -151,8 +165,51 @@ func (d *Daemon) tick(ctx context.Context) error {
 		return nil
 	}
 
-	// hard cap
+	stable := d.loadStable(x)
 	if sensors.OverHardCap(read.Temps, hardCap) {
+		ones := make([]float64, n)
+		for i := range ones {
+			ones[i] = 1
+		}
+		trialCap := d.inTrial && d.search != nil
+		downCandCap := trialCap && d.search.Mode == search.TrialOver &&
+			d.search.Phase == 1 && d.overDir < 0
+		emergency := !trialCap || !downCandCap
+		if trialCap {
+			// The trial duty failed to hold the cap: discard it so no settle
+			// evaluation can commit a vector that never produced the
+			// observed temps.
+			switch {
+			case d.search.Mode == search.TrialUnder:
+				d.lastUnderAt = time.Now()
+			case downCandCap:
+				// A quieter step tripped the cap: the incumbent level is the
+				// best tested one. Hold it and back off.
+				d.overDir = 1
+				d.overFails = 0
+				d.overHoldUntil = time.Now().Add(8 * d.settleDuration())
+			default:
+				d.overFails += 2
+			}
+			d.inTrial = false
+			d.search = nil
+			d.publishTrial()
+		}
+		if emergency && stable && profile.MaxPWMDelta(d.uRef, ones) > 0.05 {
+			// The incumbent regime cannot hold the hard cap. Record full
+			// speed as this cell's reference so control and interpolation
+			// stay safe; the over-trial descent will re-test quieter levels
+			// once temps allow.
+			old := append([]float64(nil), d.uRef...)
+			k := profile.Knot{X: x, TAmb: read.TAmb, U: append([]float64(nil), ones...), U0: old}
+			d.Prof.AppendKnot(k)
+			_ = d.Prof.Save()
+			copy(d.uRef, ones)
+			d.overDir = -1
+			d.overFails = 0
+			d.overHoldUntil = time.Time{}
+		}
+		copy(d.uApply, ones)
 		d.setAction("hard cap hit — fans at 100%")
 		for i := 0; i < n; i++ {
 			_ = d.writeGroupDuty(i, 1)
@@ -176,70 +233,219 @@ func (d *Daemon) tick(ctx context.Context) error {
 		}
 	}
 
-	stable := d.loadStable(x)
 	miss := sensors.MissTarget(read.Temps, targets, human.TempTargetOffsetC)
 	under := sensors.UnderTarget(read.Temps, targets, human.TempTargetOffsetC, underMargin)
-	settleDur := time.Duration(d.Groups.SettleSec * float64(time.Second))
+	settleDur := d.settleDuration()
 	underCooldown := time.Since(d.lastUnderAt) >= settleDur
 	newCell := d.farFromKnots(x, read.TAmb)
 	ambientDrift := d.ambientDrift(x, read.TAmb)
+	// A context change or a too-hot request re-opens over-target searching
+	// even from a converged backoff, with fresh step escalation, and resets
+	// the under-probe shrink factor.
+	if (stable && (newCell || ambientDrift)) || hot {
+		d.overDir = 1
+		d.overFails = 0
+		d.overHoldUntil = time.Time{}
+		d.underFails = 0
+		d.underScale = 0
+		d.underHoldUntil = time.Time{}
+	}
 	// Prefer under-target step-down whenever temps have margin. Do not start
 	// mixed explore while under-cooled (newCell/ambientDrift used to force
 	// TrialExplore and blocked under trials). During under cooldown, skip
 	// newCell/ambient searches so PWM is not yanked back toward the old knot.
-	underReady := under && underCooldown
+	settled := d.tempsSettled(read)
+	underReady := under && underCooldown && settled && !time.Now().Before(d.underHoldUntil)
+	overReady := miss && !time.Now().Before(d.overHoldUntil)
 	needSearch := d.inTrial || !d.seedDone ||
-		(stable && (miss || hot || underReady || loud ||
+		(stable && settled && ((miss && overReady) || hot || underReady || loud ||
 			(!under && (newCell || ambientDrift))))
 
 	if needSearch && stable && d.search == nil {
 		base := uInterp
-		if miss && len(d.uRef) == n {
-			base = d.uRef
+		mode := search.TrialExplore
+		switch {
+		case miss || hot:
+			mode = search.TrialOver
+			// A/B against what is applied right now: after a hard-cap
+			// excursion that is the only honest incumbent.
+			if len(d.uApply) == n {
+				base = append([]float64(nil), d.uApply...)
+			} else if miss && len(d.uRef) == n {
+				base = append([]float64(nil), d.uRef...)
+			}
+		case underReady:
+			mode = search.TrialUnder
+			// Step down from the cell's tested reference, not the IDW blend:
+			// the blend pulls in higher-duty knots from neighboring cells, so
+			// a quieter candidate could land above the commit reference and
+			// be rejected by construction every cooldown cycle.
+			if cr := d.cellRef(x, read.TAmb, uInterp); len(cr) == n {
+				base = cr
+			}
 		}
-		mode := search.PickTrialMode(miss, hot, underReady)
 		d.search = search.NewState(base, human.SearchAggression, time.Now().UnixNano(), mode, d.minPWMSlice(n))
+		d.search.FailStreak = d.overFails
+		d.search.Dir = d.overDir
+		d.search.StepScale = d.underScale
 		d.inTrial = true
 		d.trialStart = time.Now()
 		d.publishTrial()
 	}
 
-	if d.inTrial && d.search != nil && stable {
+	if d.inTrial && d.search != nil {
+		if !stable {
+			// Hold the current trial duties; falling back to exploit here
+			// would yank duties back to the knot mid-trial and corrupt the
+			// settle measurement.
+			d.setAction("trial: holding (load unsettled)")
+			return nil
+		}
 		if d.search.Mode == search.TrialUnder && miss {
 			d.inTrial = false
 			d.search = nil
 			d.lastUnderAt = time.Now()
+			d.underProbeFailed()
 			d.publishTrial()
 		} else {
-			d.setAction("trial: " + trialModeName(d.search.Mode))
-			over := miss || hot
-			candidate := d.search.SuggestTrial()
-			for i := 0; i < n; i++ {
-				candidate[i] = d.clampGroupDuty(i, candidate[i])
-				_ = d.writeGroupDuty(i, candidate[i])
+			s := d.search
+			var duties []float64
+			switch {
+			case s.Mode == search.TrialOver && s.Phase == 0:
+				// Base phase: hold the incumbent duty vector so the
+				// candidate phase has a measured state to beat.
+				duties = append([]float64(nil), s.URef...)
+				d.setAction("trial: over (holding base)")
+			case s.Mode == search.TrialUnder || s.Mode == search.TrialOver:
+				duties = s.SuggestTrial()
+				d.setAction("trial: " + trialModeName(s.Mode))
+			default:
+				duties = s.SuggestTrial()
+				d.setAction("trial: " + trialModeName(s.Mode))
 			}
-			d.uApply = candidate
+			for i := 0; i < n; i++ {
+				duties[i] = d.clampGroupDuty(i, duties[i])
+				_ = d.writeGroupDuty(i, duties[i])
+			}
+			d.uApply = duties
 			if time.Since(d.trialStart) >= settleDur {
 				o := profile.Observation{
-					X: x, TAmb: read.TAmb, U: candidate, Temps: read.Temps,
+					X: x, TAmb: read.TAmb, U: duties, Temps: read.Temps,
 					RPMSum: d.rpmSum(read), Trial: true,
 				}
 				_ = sensors.AppendObs(d.obsPath, o)
-				os, _ := search.Score(read.Temps, targets, read.TAmb, human.NoiseWeight, o.RPMSum, human.SearchAggression)
-				uRef := d.cellRef(x, read.TAmb, uInterp)
+				os, _ := search.ScoreRaw(read.Temps, targets, human.NoiseWeight, o.RPMSum, human.SearchAggression)
+				// Judge the candidate against the base this trial was
+				// proposed from; recomputing cellRef here could measure
+				// against a different knot if the nearest one moved.
+				uRef := s.URef
+				if s.Mode == search.TrialOver && s.Phase == 0 {
+					// Base phase done: measure it, then test the candidate.
+					s.BaseOS = os
+					s.Phase = 1
+					d.trialStart = time.Now()
+					if debugTrials {
+						fmt.Printf("DEBUG base done os=%.2f base=%.2v cpu=%.1f\n", os, duties, read.Temps["cpu"])
+					}
+					return nil
+				}
 				commit := false
-				switch d.search.Mode {
+				endTrial := true
+				switch s.Mode {
 				case search.TrialUnder:
-					commit = search.ShouldCommitUnder(uRef, candidate, d.Groups.CommitPWMThreshUnder, os, miss)
 					d.lastUnderAt = time.Now()
+					moved := search.ShouldCommit(uRef, duties, d.Groups.CommitPWMThreshUnder)
+					switch {
+					case os > 0 || miss:
+						// The step pushed temps past the comfort band:
+						// too deep. Shrink the next probe.
+						d.underProbeFailed()
+					case !settled && s.Extends < maxPhaseExtends:
+						// Temps are still moving toward the candidate's
+						// equilibrium; keep observing before judging.
+						s.Extends++
+						d.trialStart = time.Now()
+						endTrial = false
+					case d.tempsRising(read):
+						// Still climbing after the full observation budget:
+						// the equilibrium sits deeper than this probe may
+						// go. Treat as too deep and shrink.
+						d.underProbeFailed()
+					case !moved:
+						// Stable, safe, but below the commit threshold:
+						// this cell is at its quietest committable level.
+						d.underConverged()
+					default:
+						commit = search.DutiesNotAboveRef(uRef, duties)
+						if commit {
+							d.underFails = 0
+							d.underScale = 0
+						} else {
+							d.underProbeFailed()
+						}
+					}
+				case search.TrialOver:
+					if !settled && s.Extends < maxPhaseExtends {
+						// Temps are still moving toward the candidate's
+						// equilibrium; keep observing so the commit decision
+						// reflects the settled state, not the transient.
+						s.Extends++
+						d.trialStart = time.Now()
+						endTrial = false
+						break
+					}
+					if d.overDir < 0 && d.tempsRising(read) {
+						// A quieter step whose temps are still climbing has
+						// an unsafely hotter equilibrium: hold the incumbent
+						// and pause probing.
+						d.overDir = 1
+						d.overFails = 0
+						d.overHoldUntil = time.Now().Add(8 * settleDur)
+						break
+					}
+					switch search.EvaluateOverStep(uRef, duties, d.Groups.CommitPWMThresh, os, s.BaseOS, d.overDir) {
+					case search.OverCommit:
+						commit = true
+						d.overFails = 0
+					case search.OverEscalate:
+						d.overFails++
+					case search.OverFlipDown:
+						d.overDir = -1
+						d.overFails++
+					case search.OverConverged:
+						// The incumbent is the converged regime: hold it
+						// and pause probing.
+						d.overDir = 1
+						d.overFails = 0
+						d.overHoldUntil = time.Now().Add(8 * settleDur)
+					}
+					if !commit && d.overFails >= 3 {
+						// Neither direction improves on the tested level:
+						// converged. Hold it and pause probing.
+						d.overDir = 1
+						d.overFails = 0
+						d.overHoldUntil = time.Now().Add(8 * settleDur)
+					}
 				default:
-					commit = search.ShouldCommit(uRef, candidate, d.Groups.CommitPWMThresh) && (os == 0 || !over)
+					// Mixed explore: only commit a perturbation that keeps
+					// every raw target met and never raises duty — discovery
+					// in the comfort band must not trade quiet for noise or
+					// drift the cell away from its tested reference.
+					commit = search.ShouldCommit(uRef, duties, d.Groups.CommitPWMThresh) &&
+						os == 0 && !miss && search.DutiesNotAboveRef(uRef, duties)
+				}
+				if debugTrials {
+					fmt.Printf("DEBUG settle mode=%d dir=%d phase=%d extends=%d os=%.2f baseOS=%.2f commit=%v end=%v cand=%.2v uRef=%.2v fails=%d cpu=%.1f\n",
+						s.Mode, d.overDir, s.Phase, s.Extends, os, s.BaseOS, commit, endTrial, duties, uRef, d.overFails, read.Temps["cpu"])
 				}
 				if commit {
-					k := profile.Knot{X: x, TAmb: read.TAmb, U: append([]float64(nil), candidate...), U0: append([]float64(nil), uRef...)}
+					k := profile.Knot{X: x, TAmb: read.TAmb, U: append([]float64(nil), duties...), U0: append([]float64(nil), uRef...)}
 					d.Prof.AppendKnot(k)
 					_ = d.Prof.Save()
-					copy(d.uRef, candidate)
+					copy(d.uRef, duties)
+				}
+				if !endTrial {
+					return nil
 				}
 				d.inTrial = false
 				d.search = nil
@@ -268,6 +474,72 @@ func (d *Daemon) minPWMSlice(n int) []float64 {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.Groups.MinPWMSlice(n)
+}
+
+func (d *Daemon) settleDuration() time.Duration {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return time.Duration(d.Groups.SettleSec * float64(time.Second))
+}
+
+// underProbeFailed records a step-down probe that did not settle: the next
+// probe steps half as deep, and after repeated failures the descent backs
+// off so the cell holds its quietest tested level.
+func (d *Daemon) underProbeFailed() {
+	d.underFails++
+	d.underScale /= 2
+	if d.underScale < 1.0/32 {
+		d.underScale = 1.0 / 32
+	}
+	if d.underFails >= 5 {
+		d.underConverged()
+	}
+}
+
+// underConverged holds the cell's current quietest tested level and pauses
+// further step-down probes until the context, targets, or feedback change.
+func (d *Daemon) underConverged() {
+	d.underFails = 0
+	d.underScale = 0
+	d.underHoldUntil = time.Now().Add(8 * d.settleDuration())
+}
+
+// tempsRising reports whether any monitored temp climbed more than
+// tempSettledDeltaC since the previous tick. For a held duty vector, rising
+// temps mean the equilibrium sits above the current state; falling temps
+// mean it sits below, so the current reading is the worst case.
+func (d *Daemon) tempsRising(r sensors.Reading) bool {
+	const tempRisingDeltaC = 0.5
+	for k, v := range r.Temps {
+		if p, ok := d.prevTemps[k]; ok && v-p > tempRisingDeltaC {
+			return true
+		}
+	}
+	return false
+}
+
+// tempsSettled reports whether every monitored temp moved less than
+// tempSettledDeltaC since the previous tick. A/B trials are only sound when
+// measured from a thermally settled baseline: from a rising or falling
+// transient, a step-down candidate looks free because its equilibrium
+// overshoot has not materialized yet, which is what made the old ratchet
+// undershoot, trip the hard cap, and climb again forever.
+func (d *Daemon) tempsSettled(r sensors.Reading) bool {
+	const tempSettledDeltaC = 0.5
+	defer func() { d.prevTemps = r.Temps }()
+	if d.prevTemps == nil {
+		return false
+	}
+	for k, v := range r.Temps {
+		p, ok := d.prevTemps[k]
+		if !ok {
+			return false
+		}
+		if v-p > tempSettledDeltaC || p-v > tempSettledDeltaC {
+			return false
+		}
+	}
+	return len(r.Temps) > 0
 }
 
 // targetsSnapshot returns targets, hard caps, and undercool margin under lock.
@@ -342,7 +614,7 @@ func (d *Daemon) farFromKnots(x profile.LoadContext, tAmb float64) bool {
 	minD := 1e9
 	for _, k := range knots {
 		dd := profile.LoadContext{
-			CPU: math.Abs(x.CPU-k.X.CPU), GPU0: math.Abs(x.GPU0-k.X.GPU0), GPU1: math.Abs(x.GPU1-k.X.GPU1),
+			CPU: math.Abs(x.CPU - k.X.CPU), GPU0: math.Abs(x.GPU0 - k.X.GPU0), GPU1: math.Abs(x.GPU1 - k.X.GPU1),
 		}
 		dist := math.Sqrt(dd.CPU*dd.CPU + dd.GPU0*dd.GPU0 + dd.GPU1*dd.GPU1)
 		if math.Abs(tAmb-k.TAmb) > d.Groups.AmbientStepC {
@@ -494,6 +766,13 @@ func (d *Daemon) ApplyTargets(targets, hard config.TempTargets) error {
 	if err := d.Groups.MergeTargets(targets, hard); err != nil {
 		return err
 	}
+	// New targets invalidate the converged-regime backoff and probe state.
+	d.overDir = 1
+	d.overFails = 0
+	d.overHoldUntil = time.Time{}
+	d.underFails = 0
+	d.underScale = 0
+	d.underHoldUntil = time.Time{}
 	return nil
 }
 
