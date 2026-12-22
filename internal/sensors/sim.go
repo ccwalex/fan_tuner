@@ -88,4 +88,14 @@ func (s *SimBackend) WriteGPUFan(gpu int, pct float64) error {
 
 func (s *SimBackend) ReleaseControl() error { return nil }
 
+// GPUFanPct exposes the written GPU fan duty for tests.
+func (s *SimBackend) GPUFanPct(gpu int) float64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if gpu < 0 || gpu >= len(s.gpuFan) {
+		return -1
+	}
+	return s.gpuFan[gpu]
+}
+
 func (s *SimBackend) GroupCount() int { return len(s.Groups.Groups) }

@@ -61,6 +61,15 @@ func TargetDuty(p config.GPUParams, tempC float64) float64 {
 	return 0
 }
 
+// ForceAll pins every GPU fan at pct and syncs internal slew state so the
+// next normal tick descends from the forced level instead of re-ramping.
+func (c *Controller) ForceAll(pct float64) {
+	for i := range c.Duty {
+		c.Duty[i] = pct
+		c.On[i] = pct > 0
+	}
+}
+
 // Tick updates duties from GPU temps; returns duties to apply (nil = auto).
 func (c *Controller) Tick(temps []float64, dt float64) []float64 {
 	if c.Cfg.Mode != "curve" {
