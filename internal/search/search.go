@@ -97,7 +97,14 @@ func (s *State) SuggestTrial() []float64 {
 	step := exploreStep * s.Aggression
 	switch s.Mode {
 	case TrialOver:
-		up := step * (1 + 0.5*float64(s.FailStreak)) * float64(s.Dir)
+		// Escalation exists to punch through when climbing fails to cool;
+		// a quieter probe must never inherit it, or a failed climb hands
+		// the next trial an oversized down-step and the loop sawtooths.
+		esc := 1 + 0.5*float64(s.FailStreak)
+		if s.Dir < 0 {
+			esc = 1
+		}
+		up := step * esc * float64(s.Dir)
 		if s.RNG.Float64() < 0.4 {
 			for i := range out {
 				out[i] = clampGroup(out[i]+up*2, s.minAt(i))

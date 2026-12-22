@@ -119,6 +119,26 @@ func TestSuggestTrialUnderHoldsProposal(t *testing.T) {
 	}
 }
 
+// TestSuggestTrialZeroAggressionStillSteps guards the silent-search-killer:
+// with the feedback-defaulted aggression of 1, an under proposal must differ
+// from the incumbent so step-down can actually happen.
+func TestSuggestTrialZeroAggressionStillSteps(t *testing.T) {
+	uRef := []float64{0.8, 0.8, 0.8, 0.8, 0.8}
+	for seed := int64(0); seed < 30; seed++ {
+		s := NewState(uRef, 1, seed, TrialUnder, nil)
+		cand := s.SuggestTrial()
+		same := true
+		for j := range cand {
+			if cand[j] != uRef[j] {
+				same = false
+			}
+		}
+		if same {
+			t.Fatalf("under proposal equals incumbent at default aggression, seed=%d", seed)
+		}
+	}
+}
+
 func TestPickTrialMode(t *testing.T) {
 	if PickTrialMode(true, false, true) != TrialOver {
 		t.Fatal("miss wins over under")
